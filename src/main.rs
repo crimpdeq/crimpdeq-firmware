@@ -41,8 +41,8 @@ use esp_hal::{
     flash::{Config as FlashConfig, Flash},
     gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
     i2c::master::{Config as I2cConfig, I2c},
-    peripherals::{GPIO2, RMT, USB_DEVICE},
-    rmt::Rmt,
+    peripherals::{GPIO2, RMT, RMT_CH0, USB_DEVICE},
+    rmt::{Rmt, RmtConfig, TxConfig},
     rtc_cntl::{
         CpuRetentionStorage,
         WakeLock,
@@ -149,12 +149,13 @@ const SETTINGS_WRITE_RETRY_DELAY: Duration = Duration::from_secs(1);
 const STATUS_LED_RMT_RATE: Rate = Rate::from_mhz(80);
 type StatusLed<'d> = RmtSmartLeds<'d, STATUS_LED_RMT_BUFFER_SIZE, Async, RGB8, color_order::Grb>;
 
-/// RMT peripheral and data pin of the status LED.
+/// RMT peripheral, transmit channel and data pin of the status LED.
 ///
 /// The RMT driver holds its clock, which keeps the chip out of light sleep, so each write creates
 /// the driver and drops it afterwards. The pin then stays a low output.
 struct StatusLedPort {
     rmt: RMT<'static>,
+    channel: RMT_CH0<'static>,
     pin: GPIO2<'static>,
 }
 
@@ -315,6 +316,7 @@ async fn main(spawner: Spawner) -> ! {
     // The ESP32-C3 Rust board, which can run the mock build, also has a WS2812 on GPIO2.
     let status_led = StatusLedPort {
         rmt: peripherals.RMT,
+        channel: peripherals.RMT_CH0,
         pin: peripherals.GPIO2,
     };
 
@@ -460,19 +462,24 @@ fn status_led_mode() -> StatusLedMode {
 }
 
 async fn set_status_led(led: &mut StatusLedPort, color: RGB8) {
-    let rmt = match Rmt::new(led.rmt.reborrow(), STATUS_LED_RMT_RATE) {
+    let rmt = match Rmt::new(led.rmt.reborrow(), RmtConfig::default()) {
         Ok(rmt) => rmt.into_async(),
         Err(e) => {
             warn!("Failed to initialize RMT: {:?}", e);
             return;
         }
     };
-    let mut driver = match StatusLed::new(
-        STATUS_LED_TIMING,
-        rmt.channel0,
-        led.pin.reborrow(),
-        STATUS_LED_RMT_RATE,
+    let channel = match rmt.async_tx_channel(
+        led.channel.reborrow(),
+        TxConfig::default().with_tick_rate(STATUS_LED_RMT_RATE),
     ) {
+        Ok(channel) => channel,
+        Err(e) => {
+            warn!("Failed to configure the RMT channel: {:?}", e);
+            return;
+        }
+    };
+    let mut driver = match StatusLed::new(STATUS_LED_TIMING, channel, led.pin.reborrow()) {
         Ok(driver) => driver,
         Err(e) => {
             warn!(
