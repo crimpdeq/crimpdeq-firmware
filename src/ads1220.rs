@@ -16,6 +16,7 @@ use esp_hal::{
     gpio::{Input, Output},
     rtc_cntl::WakeLock,
     spi::master::Spi,
+    time,
 };
 
 const COMMAND_POWERDOWN: u8 = 0x02;
@@ -269,8 +270,9 @@ impl<'d> Ads1220<'d> {
         Ok(registers)
     }
 
-    /// Wait for the next conversion and read it.
-    async fn read_raw(&mut self) -> Result<i32, Ads1220Error> {
+    /// Wait for the next conversion and read it. Also returns when it was ready, which the duration
+    /// of the SPI transfer does not affect.
+    async fn read_raw(&mut self) -> Result<(i32, time::Instant), Ads1220Error> {
         Timer::at(self.first_conversion_at).await;
 
         // DRDY falls once a conversion is ready and rises on the first SCLK of its read, so every
@@ -282,6 +284,7 @@ impl<'d> Ads1220<'d> {
         )
         .await
         .map_err(|_| Ads1220Error::DataReadyTimeout)?;
+        let ready_at = time::Instant::now();
         let mut transaction = [0; 3];
         self.chip_select.set_low();
         let result = SpiBus::transfer_in_place(&mut self.spi, &mut transaction).await;
@@ -289,13 +292,14 @@ impl<'d> Ads1220<'d> {
         result.map_err(|_| Ads1220Error::Spi)?;
 
         // Sign-extend the 24-bit two's complement result.
-        Ok(i32::from_be_bytes([transaction[0], transaction[1], transaction[2], 0]) >> 8)
+        let raw = i32::from_be_bytes([transaction[0], transaction[1], transaction[2], 0]) >> 8;
+        Ok((raw, ready_at))
     }
 
     async fn take_samples(&mut self, num_samples: usize) -> Result<f32, Ads1220Error> {
         let mut total = 0i64;
         for _ in 0..num_samples {
-            total += i64::from(self.read_raw().await?);
+            total += i64::from(self.read_raw().await?.0);
         }
         Ok((total as f64 / num_samples as f64) as f32)
     }
@@ -352,14 +356,15 @@ impl<'d> Ads1220<'d> {
         self.tare_value = tare_value;
     }
 
-    /// Read the load in kilograms on top of the tare.
+    /// Read the load in kilograms on top of the tare, and the time of its conversion.
     pub async fn read_calibrated(
         &mut self,
         calibration: &Calibration,
         zero_shift: f32,
-    ) -> Result<f32, Ads1220Error> {
-        let raw = self.read_raw().await?;
-        Ok(calibration.net_kg(raw, self.tare_value, zero_shift))
+    ) -> Result<(f32, time::Instant), Ads1220Error> {
+        let (raw, ready_at) = self.read_raw().await?;
+        let weight = calibration.net_kg(raw, self.tare_value, zero_shift);
+        Ok((weight, ready_at))
     }
 
     /// Collect an averaged raw calibration point at the calibration sample rate.

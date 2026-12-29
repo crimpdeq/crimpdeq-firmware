@@ -6,6 +6,7 @@ use core::convert::Infallible;
 
 use crimpdeq_calibration::{Calibration, DEFAULT_FACTOR};
 use embassy_time::{Duration, Instant, Timer};
+use esp_hal::time;
 
 use crate::{ads1220::SampleRate, progressor::BatteryStatus};
 
@@ -135,9 +136,10 @@ impl MockLoadCell {
         &mut self,
         calibration: &Calibration,
         zero_shift: f32,
-    ) -> Result<f32, Infallible> {
+    ) -> Result<(f32, time::Instant), Infallible> {
         let raw = self.read_raw().await;
-        Ok(calibration.net_kg(raw, self.tare_value, zero_shift))
+        let weight = calibration.net_kg(raw, self.tare_value, zero_shift);
+        Ok((weight, time::Instant::now()))
     }
 
     /// Returns the ADC code of the weight that the client says hangs from the load cell, as a

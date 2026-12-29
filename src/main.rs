@@ -1160,18 +1160,18 @@ async fn measurement_task(
                     continue;
                 }
 
-                let weight = match load_cell
+                let (weight, time) = match load_cell
                     .read_calibrated(&calibration, calibration_runtime.zero_shift)
                     .await
                 {
-                    Ok(weight) => weight,
+                    Ok(measurement) => measurement,
                     Err(e) => {
                         error!("Failed to read weight measurement: {:?}", e);
                         continue;
                     }
                 };
-                let now = (esp_hal::time::Instant::now().duration_since_epoch()).as_micros() as u32;
-                let timestamp = now.wrapping_sub(start_time);
+                let time = time.duration_since_epoch().as_micros() as u32;
+                let timestamp = time.wrapping_sub(start_time);
                 measurement_buffer.push((weight, timestamp));
                 // Full batches regardless of the ATT MTU, so the ring holds the same samples at
                 // any MTU; data_processing_task splits them into packets.
