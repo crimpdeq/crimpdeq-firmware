@@ -11,7 +11,8 @@ env:
 jobs:
   publish-release:
     name: Generating binary
-    permissions: write-all
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -24,10 +25,15 @@ jobs:
       - name: Enable caching
         uses: Swatinem/rust-cache@v2
       - name: Install espflash
+        env:
+          ESPFLASH_VERSION: 4.7.0
+          # Of espflash-x86_64-unknown-linux-gnu.zip. Update it together with the version.
+          ESPFLASH_SHA256: 8ab3bafeb212ccb1d7a9c422936b9bc86f8b00fe2731053ed8ab875c8d2f0c4d
         run: |
-          curl -L "https://github.com/esp-rs/espflash/releases/latest/download/espflash-x86_64-unknown-linux-gnu.zip" -o "${HOME}/.cargo/bin/espflash.zip" && \
-          unzip "${HOME}/.cargo/bin/espflash.zip" -d "${HOME}/.cargo/bin/" && \
-          rm "${HOME}/.cargo/bin/espflash.zip" && \
+          curl -fL "https://github.com/esp-rs/espflash/releases/download/v${ESPFLASH_VERSION}/espflash-x86_64-unknown-linux-gnu.zip" -o "${RUNNER_TEMP}/espflash.zip"
+          echo "${ESPFLASH_SHA256}  ${RUNNER_TEMP}/espflash.zip" | sha256sum --check
+          # Overwrites an espflash that the cache may have restored.
+          unzip -o "${RUNNER_TEMP}/espflash.zip" -d "${HOME}/.cargo/bin/"
           chmod u+x "${HOME}/.cargo/bin/espflash"
 
       - name: Cargo build
