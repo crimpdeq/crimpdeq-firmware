@@ -11,7 +11,7 @@ priv fn bytes(d: [u8]) -> ble.Packet {
 priv fn new_host() -> ble.Host {
     let h = ble.Host {
         todo: 0, sent: 0, fault: false, slow: false, timer: 0, connected: false, closing: false, handle: 0, mtu: 0,
-        subscribed: false, fast: false, updating: false, signal_update: false, acl_max: 0, acl_total: 0,
+        subscribed: false, fast: false, updating: false, signal_update: false, retries: 0, acl_max: 0, acl_total: 0,
         credits: 0, rx: packet(), rsp: packet(), cmd: [0; 12], cmd_n: 0,
     }
     h.init()
@@ -119,6 +119,49 @@ test "the link parameters follow the measurement, one update at a time" {
     assert answers(mut h, 5, [0x12, 1, 8, 0, 12, 0, 12, 0, 0, 0, 0x90, 1])
     assert deliver(mut h, 5, [0x13, 1, 2, 0, 0, 0]) == ble.NONE
     assert step(mut h, 0, 0) == 0
+}
+
+/// Ends a link update with this status, interval and latency.
+priv fn updated(mut h: ble.Host, status: u8, interval: u8, latency: u8, now: u64) {
+    let _e = h.receive(bytes([4, 0x3E, 10, 3, status, 0x40, 0, interval, 0, latency, 0, 0x90, 1]), now)
+}
+
+test "a link update that collides is repeated until it works" {
+    let h = linked()
+    updated(mut h, 0x2A, 24, 0, 100)
+    assert h.timer == 2_000_100 && step(mut h, 0, 100) == 0
+    h.tick(2_000_099)
+    assert step(mut h, 0, 0) == 0
+    h.tick(2_000_100)
+    assert step(mut h, 0, 0) == 0x2013
+    updated(mut h, 0, 40, 4, 2_100_000)
+    assert h.timer == 0 && step(mut h, 0, 0) == 0
+}
+
+test "a central that keeps other link parameters is asked three times" {
+    let h = linked()
+    for _i in 0u32..2 {
+        updated(mut h, 0, 24, 0, 0)
+        h.tick(2_000_000)
+        assert step(mut h, 0, 0) == 0x2013
+    }
+    updated(mut h, 0, 24, 0, 0)
+    assert h.timer == 0 && step(mut h, 0, 0) == 0
+    // A measurement needs other parameters, so it asks again.
+    h.set_measuring(true)
+    assert step(mut h, 0, 0) == 0x2013
+    updated(mut h, 0x2A, 24, 0, 0)
+    assert h.timer == 2_000_000
+}
+
+test "a measurement does not wait to repeat the update before it" {
+    let h = linked()
+    h.set_measuring(true)
+    updated(mut h, 0x2A, 24, 0, 0)
+    assert h.timer == 0
+    assert step(mut h, 0, 0) == 0x2013
+    updated(mut h, 0, 12, 0, 0)
+    assert h.timer == 0
 }
 
 test "the MTU is the smaller of both sides" {

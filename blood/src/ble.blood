@@ -29,6 +29,11 @@ const PDU: u32 = 9
 pub const VALUE: u32 = 12
 
 const FAST_ADVERTISING_US: u64 = 30_000_000
+/// Time until a request for link parameters is repeated when it had no effect. One that collides with another
+/// procedure of the link layer fails, which is common right after connecting.
+const UPDATE_RETRY_US: u64 = 2_000_000
+/// Repetitions while the wanted parameters stay the same, as the central can also refuse them.
+const UPDATE_RETRIES: u32 = 2
 const RETRY_US: u64 = 1_000_000
 
 // HCI commands, sent one at a time from the lowest bit up.
@@ -86,7 +91,7 @@ pub struct Host {
     fault: bool
 
     slow: bool
-    /// When to switch to slow advertising, or to retry a failed start. 0 for never.
+    /// When to switch to slow advertising, or to retry a failed start or link update. 0 for never.
     timer: u64
 
     connected: bool
@@ -98,6 +103,8 @@ pub struct Host {
     fast: bool
     updating: bool
     signal_update: bool
+    /// Repeated requests for the current parameters.
+    retries: u32
 
     acl_max: u32
     acl_total: u32
@@ -156,6 +163,8 @@ priv fn Packet.finish(mut p: Packet, handle: u32, cid: u32) {
 pub fn Host.set_measuring(mut h: Host, measuring: bool) {
     if !h.connected || h.fast == measuring { return }
     h.fast = measuring
+    h.retries = 0
+    h.timer = 0
     h.todo |= UPDATE
 }
 
@@ -176,7 +185,10 @@ pub fn Host.advertise(mut h: Host) {
 pub fn Host.tick(mut h: Host, now: u64) {
     if h.timer == 0 || now < h.timer { return }
     h.timer = 0
-    if h.connected { return }
+    if h.connected {
+        h.todo |= UPDATE
+        return
+    }
     if h.todo & ADV_ON != 0 { return }
     if h.slow {
         h.advertise()
@@ -364,12 +376,12 @@ priv fn Host.event(mut h: Host, p: Packet, now: u64) -> u8 {
     } else if code == 0x10 {
         h.fault = true
     } else if code == 0x3E {
-        return h.le_event(p)
+        return h.le_event(p, now)
     }
     NONE
 }
 
-priv fn Host.le_event(mut h: Host, p: Packet) -> u8 {
+priv fn Host.le_event(mut h: Host, p: Packet, now: u64) -> u8 {
     let kind = p.b[3]
     let status = p.b[4]
     if kind == 0x01 || kind == 0x0A {
@@ -385,6 +397,7 @@ priv fn Host.le_event(mut h: Host, p: Packet) -> u8 {
         h.fast = false
         h.updating = false
         h.signal_update = false
+        h.retries = 0
         h.credits = h.acl_total
         h.rx.n = 0
         h.rsp.n = 0
@@ -396,8 +409,23 @@ priv fn Host.le_event(mut h: Host, p: Packet) -> u8 {
         h.updating = false
         // The central does not support the link layer procedure.
         if status == 0x1A { h.signal_update = true }
+        h.check_update(status == 0 && h.fits(p.get16(7), p.get16(9)), now)
     }
     NONE
+}
+
+/// Whether an interval and a latency are what `put_params` asks for.
+priv fn Host.fits(h: Host, interval: u32, latency: u32) -> bool {
+    if h.fast { interval == 12 && latency == 0 } else { interval >= 24 && interval <= 40 && latency == 4 }
+}
+
+/// Plans to repeat an update that did not bring the wanted parameters, unless a new one waits already.
+priv fn Host.check_update(mut h: Host, done: bool, now: u64) {
+    if !h.connected || h.todo & UPDATE != 0 { return }
+    h.timer = 0
+    if done || h.retries == UPDATE_RETRIES { return }
+    h.retries += 1
+    h.timer = now + UPDATE_RETRY_US
 }
 
 priv fn Host.completed(mut h: Host, status: u8, p: Packet, now: u64) {
@@ -405,7 +433,10 @@ priv fn Host.completed(mut h: Host, status: u8, p: Packet, now: u64) {
     h.sent = 0
     if status != 0 {
         if bit & INIT != 0 { h.fault = true }
-        if bit == UPDATE { h.signal_update = true }
+        if bit == UPDATE {
+            h.signal_update = true
+            h.check_update(false, now)
+        }
         if bit & ADVERTISE != 0 && !h.connected {
             // `slow` makes the timer start over with fast advertising.
             h.todo &= ~ADVERTISE
