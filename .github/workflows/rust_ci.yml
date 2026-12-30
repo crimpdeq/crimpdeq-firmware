@@ -5,16 +5,20 @@ on:
     branches:
       - main
     paths-ignore:
-      - "**/README.md"
       - "**/*.md"
       - "**/*.kicad*"
       - .github/workflows/release.yml
   pull_request:
     paths-ignore:
-      - "**/README.md"
+      - "**/*.md"
       - "**/*.kicad*"
       - .github/workflows/release.yml
   workflow_dispatch:
+
+# Cancels superseded PR runs. Runs on main get a group of their own, so they always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -30,27 +34,40 @@ jobs:
           - command: build
             args: --release
             toolchain: stable
+            target: riscv32imc-unknown-none-elf
           # rustfmt.toml uses nightly-only options.
           - command: fmt
             args: --all -- --check
             toolchain: nightly
+            components: rustfmt
           - command: clippy
             args: --all-features --workspace -- -D warnings
             toolchain: stable
+            target: riscv32imc-unknown-none-elf
+            components: clippy
           # The calibration crate's tests, on the host.
           - command: test-host
             args: ""
             toolchain: stable
+    env:
+      # Overrides rust-toolchain.toml, which would make the first plain `rustc` or `cargo` call
+      # install the stable toolchain, rust-src and the firmware target in every job.
+      RUSTUP_TOOLCHAIN: ${{ matrix.action.toolchain }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@v1
         with:
-          target: riscv32imc-unknown-none-elf
+          target: ${{ matrix.action.target }}
           toolchain: ${{ matrix.action.toolchain }}
-          components: rust-src, rustfmt, clippy
+          components: ${{ matrix.action.components }}
+      # Formatting compiles nothing.
       - name: Enable caching
+        if: matrix.action.command != 'fmt'
         uses: Swatinem/rust-cache@v2
+        with:
+          # Without it the matrix jobs share a key, and only the first to finish saves its cache.
+          key: ${{ matrix.action.command }}
       - name: Run command
         run: cargo +${{ matrix.action.toolchain }} ${{ matrix.action.command }} ${{ matrix.action.args }}
