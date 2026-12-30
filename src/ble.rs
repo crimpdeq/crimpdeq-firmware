@@ -16,7 +16,10 @@ pub const L2CAP_CHANNELS_MAX: usize = 2; // Signal + att
 /// Size of L2CAP packets
 pub const L2CAP_MTU: usize = 255;
 
-/// Time spent advertising at the default 160 ms interval after boot or a disconnect.
+/// Advertising interval after boot or a disconnect. A scanner only listens part of the time, so the
+/// shortest interval lets a client find the device much sooner.
+const FAST_ADVERTISING_INTERVAL: Duration = Duration::from_millis(20);
+/// Time spent advertising at the fast interval.
 const FAST_ADVERTISING_DURATION: Duration = Duration::from_secs(30);
 /// Advertising interval once fast advertising ends.
 const SLOW_ADVERTISING_INTERVAL: Duration = Duration::from_micros(1_022_500);
@@ -107,6 +110,14 @@ pub struct ProgressorService {
     pub control_point: [u8; CONTROL_POINT_MAX_PAYLOAD_SIZE],
 }
 
+fn advertisement_parameters(interval: Duration) -> AdvertisementParameters {
+    AdvertisementParameters {
+        interval_min: interval,
+        interval_max: interval,
+        ..Default::default()
+    }
+}
+
 /// Create an advertiser to use to connect to a BLE Central, and wait for it to connect.
 pub async fn advertise<'values, 'server, C: Controller>(
     peripheral: &mut Peripheral<'values, C, DefaultPacketPool>,
@@ -119,20 +130,21 @@ pub async fn advertise<'values, 'server, C: Controller>(
 
     debug!("Advertising BLE");
     let advertiser = peripheral
-        .advertise(&Default::default(), advertisement)
+        .advertise(
+            &advertisement_parameters(FAST_ADVERTISING_INTERVAL),
+            advertisement,
+        )
         .await?;
     let conn = match with_timeout(FAST_ADVERTISING_DURATION, advertiser.accept()).await {
         Ok(conn) => conn?,
         Err(_) => {
             // Dropping the fast advertiser stops it.
             debug!("Switching to slow BLE advertising");
-            let params = AdvertisementParameters {
-                interval_min: SLOW_ADVERTISING_INTERVAL,
-                interval_max: SLOW_ADVERTISING_INTERVAL,
-                ..Default::default()
-            };
             peripheral
-                .advertise(&params, advertisement)
+                .advertise(
+                    &advertisement_parameters(SLOW_ADVERTISING_INTERVAL),
+                    advertisement,
+                )
                 .await?
                 .accept()
                 .await?

@@ -139,6 +139,14 @@ const STATUS_LED_OFF: RGB8 = RGB8 { r: 0, g: 0, b: 0 };
 const STATUS_LED_DISCONNECTED: RGB8 = RGB8 { r: 0, g: 0, b: 255 };
 const STATUS_LED_CONNECTED: RGB8 = RGB8 { r: 0, g: 255, b: 0 };
 const STATUS_LED_LOW_BATTERY: RGB8 = RGB8 { r: 255, g: 0, b: 0 };
+/// Time that a new color stays lit before it only flashes, as a lit LED drains the battery also
+/// while the chip light-sleeps.
+const STATUS_LED_CHANGE_TIME: Duration = Duration::from_secs(2);
+const STATUS_LED_FLASH_TIME: Duration = Duration::from_millis(50);
+const STATUS_LED_FLASH_PERIOD: Duration = Duration::from_secs(3);
+/// The low battery blink is easier to notice, as the device soon turns off.
+const STATUS_LED_LOW_BATTERY_FLASH_TIME: Duration = Duration::from_millis(250);
+const STATUS_LED_LOW_BATTERY_FLASH_PERIOD: Duration = Duration::from_secs(1);
 /// Delay before retrying failed BLE advertising.
 const BLE_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Attempts to store a settings change before giving up, so a flash that keeps failing cannot
@@ -165,6 +173,34 @@ enum StatusLedMode {
     Disconnected,
     Connected,
     LowBattery,
+}
+
+impl StatusLedMode {
+    const fn color(self) -> RGB8 {
+        match self {
+            Self::Off => STATUS_LED_OFF,
+            Self::Disconnected => STATUS_LED_DISCONNECTED,
+            Self::Connected => STATUS_LED_CONNECTED,
+            Self::LowBattery => STATUS_LED_LOW_BATTERY,
+        }
+    }
+
+    /// Returns how long the LED stays lit when the mode starts, then the length and the period of
+    /// its flashes.
+    const fn timing(self) -> (Duration, Duration, Duration) {
+        match self {
+            Self::Off | Self::Disconnected | Self::Connected => (
+                STATUS_LED_CHANGE_TIME,
+                STATUS_LED_FLASH_TIME,
+                STATUS_LED_FLASH_PERIOD,
+            ),
+            Self::LowBattery => (
+                STATUS_LED_LOW_BATTERY_FLASH_TIME,
+                STATUS_LED_LOW_BATTERY_FLASH_TIME,
+                STATUS_LED_LOW_BATTERY_FLASH_PERIOD,
+            ),
+        }
+    }
 }
 
 // Helper macro for static allocation
@@ -226,8 +262,9 @@ async fn main(spawner: Spawner) -> ! {
     // Initialize RTT for defmt logging
     rtt_target::rtt_init_defmt!();
 
-    // System initialization
-    let config = Config::default().with_cpu_clock(CpuClock::max());
+    // System initialization. 80 MHz keeps up with 1000 SPS and draws less than 160 MHz, also while
+    // the CPU waits during a measurement, when the chip does not light-sleep.
+    let config = Config::default().with_cpu_clock(CpuClock::_80MHz);
     let peripherals = esp_hal::init(config);
 
     // Allocate 72KB of heap memory
@@ -500,6 +537,7 @@ async fn set_status_led(led: &mut StatusLedPort, color: RGB8) {
     }
 }
 
+/// Shows the device state: a new color stays lit for a moment, then flashes.
 #[embassy_executor::task]
 async fn status_led_task(mut led: StatusLedPort) {
     let mut state_changes = STATE_CHANGED
@@ -507,6 +545,8 @@ async fn status_led_task(mut led: StatusLedPort) {
         .expect("Missing state change receiver for the status LED task");
     set_status_led(&mut led, STATUS_LED_OFF).await;
     let mut current_mode = StatusLedMode::Off;
+    let mut lit = false;
+    let mut next_change = Instant::now();
     let mut sleep_led_ready = false;
 
     loop {
@@ -534,38 +574,27 @@ async fn status_led_task(mut led: StatusLedPort) {
             }
         }
 
+        // The state also changes without a new color, which must not restart the flash timing.
         let mode = status_led_mode();
-        if mode == StatusLedMode::LowBattery {
-            // Blink until the state changes.
-            set_status_led(&mut led, STATUS_LED_LOW_BATTERY).await;
-            if let Either::First(_) = select(
-                Timer::after(Duration::from_millis(250)),
-                state_changes.changed(),
-            )
-            .await
-            {
-                set_status_led(&mut led, STATUS_LED_OFF).await;
-                select(
-                    Timer::after(Duration::from_millis(750)),
-                    state_changes.changed(),
-                )
-                .await;
-            }
-            current_mode = StatusLedMode::LowBattery;
-            continue;
-        }
-
-        // Only write the LED when its color changes.
+        let (change_time, flash_time, flash_period) = mode.timing();
+        let now = Instant::now();
         if mode != current_mode {
-            let color = match mode {
-                StatusLedMode::Off | StatusLedMode::LowBattery => STATUS_LED_OFF,
-                StatusLedMode::Disconnected => STATUS_LED_DISCONNECTED,
-                StatusLedMode::Connected => STATUS_LED_CONNECTED,
-            };
-            set_status_led(&mut led, color).await;
+            set_status_led(&mut led, mode.color()).await;
             current_mode = mode;
+            lit = true;
+            next_change = now + change_time;
+        } else if now >= next_change {
+            lit = !lit;
+            let color = if lit { mode.color() } else { STATUS_LED_OFF };
+            set_status_led(&mut led, color).await;
+            next_change = now
+                + if lit {
+                    flash_time
+                } else {
+                    flash_period - flash_time
+                };
         }
-        state_changes.changed().await;
+        select(Timer::at(next_change), state_changes.changed()).await;
     }
 }
 
@@ -607,7 +636,7 @@ async fn deep_sleep_task(mut low_power: LowPower<'static>) {
     const DISCONNECTED_IDLE_TIMEOUT_MS: u32 = 4 * 60 * 1000;
     /// Covers long rests between sets, while a client left connected cannot keep the device awake
     /// indefinitely. Only power cycling wakes the device from deep sleep.
-    const CONNECTED_IDLE_TIMEOUT_MS: u32 = 30 * 60 * 1000;
+    const CONNECTED_IDLE_TIMEOUT_MS: u32 = 10 * 60 * 1000;
     const DEEP_SLEEP_FAILSAFE_SECS: u64 = 10 * 365 * 24 * 60 * 60;
 
     let mut state_changes = STATE_CHANGED
@@ -1160,18 +1189,18 @@ async fn measurement_task(
                     continue;
                 }
 
-                let weight = match load_cell
+                let (weight, time) = match load_cell
                     .read_calibrated(&calibration, calibration_runtime.zero_shift)
                     .await
                 {
-                    Ok(weight) => weight,
+                    Ok(measurement) => measurement,
                     Err(e) => {
                         error!("Failed to read weight measurement: {:?}", e);
                         continue;
                     }
                 };
-                let now = (esp_hal::time::Instant::now().duration_since_epoch()).as_micros() as u32;
-                let timestamp = now.wrapping_sub(start_time);
+                let time = time.duration_since_epoch().as_micros() as u32;
+                let timestamp = time.wrapping_sub(start_time);
                 measurement_buffer.push((weight, timestamp));
                 // Full batches regardless of the ATT MTU, so the ring holds the same samples at
                 // any MTU; data_processing_task splits them into packets.

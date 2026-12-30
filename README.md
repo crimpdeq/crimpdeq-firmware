@@ -18,13 +18,13 @@ These specs describe PCB V4 with case [`v4.1.0`](https://github.com/crimpdeq/cri
 
 - Rechargeable battery with USB‑C charging, also while switched off
 - Battery level reporting with a MAX17048 fuel gauge
-- RGB status LED for connection and low-battery status
+- RGB status LED: blue while disconnected, green while connected, red on a low battery. A new color stays on for 2 seconds, then flashes every 3 seconds
 - ADS1220 24-bit load-cell ADC
 - Communicates via Bluetooth Low Energy (BLE)
 - Open-source firmware written in Rust
 - Open-source PCB design
 - Open-source 3D case design
-- Automatic sleep when inactive
+- Automatic sleep after 4 minutes without a connection, or 10 minutes connected without measuring or sending commands
 - Compatible with Tindeq Progressor app ([Android](https://play.google.com/store/apps/details?id=com.progressor&hl=es_419) | [iOS](https://apps.apple.com/es/app/tindeq-progressor/id1380412428))
 - Compatible with Frez app (formerly ClimbHarder) ([Android](https://play.google.com/store/apps/details?id=com.holdtight.climbharder&pcampaignid=web_share) | [iOS](https://apps.apple.com/us/app/climbharder-no-hang-training/id6730120024))
 - Sampling frequency: 175 Hz by default, selectable from 20 to 1000 Hz with the Crimpdeq app and kept across reboots
