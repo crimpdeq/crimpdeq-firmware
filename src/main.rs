@@ -25,11 +25,12 @@ use defmt::{debug, error, info, warn};
 use embassy_executor::Spawner;
 use embassy_futures::{
     join::join,
-    select::{Either, select, select3},
+    select::{Either, Either3, select, select3},
 };
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex,
     channel::{Channel, TrySendError},
+    signal::Signal,
     watch::Watch,
 };
 use embassy_time::{Duration, Instant, Timer};
@@ -239,6 +240,8 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 const STATE_CHANGE_RECEIVERS: usize = 5;
 /// Signals device state changes, so tasks can wait for them instead of polling.
 static STATE_CHANGED: Watch<CriticalSectionRawMutex, (), STATE_CHANGE_RECEIVERS> = Watch::new();
+/// Connection interval and peripheral latency of the last connection update.
+static CONNECTION_UPDATED: Signal<CriticalSectionRawMutex, (Duration, u16)> = Signal::new();
 
 /// Updates the device state and, if it changed, wakes the tasks that wait for state changes.
 fn update_device_state<R>(update: impl FnOnce(&mut DeviceState) -> R) -> R {
@@ -1452,6 +1455,13 @@ const IDLE_CONNECTION_PARAMS: RequestedConnParams = RequestedConnParams {
     supervision_timeout: Duration::from_millis(4000),
 };
 
+/// Time for a connection parameter request to take effect, which takes up to about 350 ms, before
+/// it is sent again. A request that collides with another link layer procedure fails, and the BLE
+/// host only logs that. Right after connecting, most of them collided with a Mac.
+const CONNECTION_PARAMS_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Requests per measurement state, as a client can also refuse the parameters.
+const CONNECTION_PARAMS_ATTEMPTS: u8 = 3;
+
 /// Largest link layer payload, and the time it takes on the 1M PHY. A measurement packet then
 /// fits one link layer packet instead of four 27-byte ones, so a connection event carries more of
 /// them.
@@ -1486,8 +1496,9 @@ where
     }
 }
 
-/// Requests connection parameters that match the measurement state, and disconnects once deep
-/// sleep is requested so the client sees the link close instead of a supervision timeout.
+/// Requests connection parameters that match the measurement state, and repeats a request that has
+/// no effect. Disconnects once deep sleep is requested so the client sees the link close instead of
+/// a supervision timeout.
 async fn connection_state_task<C, P>(stack: &Stack<'_, C, P>, conn: &GattConnection<'_, '_, P>)
 where
     C: Controller
@@ -1503,6 +1514,8 @@ where
         return core::future::pending().await;
     };
     let mut measuring = None;
+    let mut attempts = 0;
+    let mut next_request = Instant::MAX;
 
     loop {
         let (sleep_state, now_measuring) = critical_section::with(|cs| {
@@ -1519,20 +1532,42 @@ where
             return core::future::pending().await;
         }
         if measuring != Some(now_measuring) {
-            let params = if now_measuring {
-                &MEASURING_CONNECTION_PARAMS
-            } else {
-                &IDLE_CONNECTION_PARAMS
-            };
+            measuring = Some(now_measuring);
+            attempts = 0;
+            next_request = Instant::now();
+        }
+        let params = if now_measuring {
+            &MEASURING_CONNECTION_PARAMS
+        } else {
+            &IDLE_CONNECTION_PARAMS
+        };
+        if Instant::now() >= next_request {
+            CONNECTION_UPDATED.reset();
             if let Err(e) = conn.raw().update_connection_params(stack, params).await {
                 warn!(
                     "Failed to request connection params: {:?}",
                     defmt::Debug2Format(&e)
                 );
             }
-            measuring = Some(now_measuring);
+            attempts += 1;
+            next_request = if attempts < CONNECTION_PARAMS_ATTEMPTS {
+                Instant::now() + CONNECTION_PARAMS_RETRY_DELAY
+            } else {
+                Instant::MAX
+            };
         }
-        state_changes.changed().await;
+        if let Either3::Third((interval, latency)) = select3(
+            state_changes.changed(),
+            Timer::at(next_request),
+            CONNECTION_UPDATED.wait(),
+        )
+        .await
+            && interval >= params.min_connection_interval
+            && interval <= params.max_connection_interval
+            && latency == params.max_latency
+        {
+            next_request = Instant::MAX;
+        }
     }
 }
 
@@ -1574,6 +1609,7 @@ async fn gatt_events_task<P: PacketPool>(
                     peripheral_latency,
                     supervision_timeout.as_millis()
                 );
+                CONNECTION_UPDATED.signal((conn_interval, peripheral_latency));
                 let (measuring, sample_rate) = critical_section::with(|cs| {
                     let state = DEVICE_STATE.borrow_ref(cs);
                     (
