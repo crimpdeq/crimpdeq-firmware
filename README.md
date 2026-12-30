@@ -103,9 +103,10 @@ Third-party material retains its own terms.
 
 The [PCB](https://github.com/crimpdeq/crimpdeq-pcb/blob/main/LICENSE) and
 [case](https://github.com/crimpdeq/crimpdeq-case/blob/main/LICENSE) have separate
-hardware licenses. You can build your own for non-commercial personal use,
-teaching or research, including through a paid fabrication service. Selling
-boards, cases, kits or devices requires prior written permission.
+hardware licenses. Check the terms for each revision you use. Section 3 of
+the Crimpdeq Non-Commercial Hardware License 1.0 allows paid fabrication
+for non-commercial personal, educational or research builds. Under that
+license, sales require prior written permission.
 
 ## Kudos
 - @bjoernQ for helping me during the development and developing the [`bleps`](https://github.com/bjoernQ/bleps) crate, which the first versions of this firmware were built on.
