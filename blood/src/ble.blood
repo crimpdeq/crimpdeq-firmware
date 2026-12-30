@@ -1,0 +1,713 @@
+/// A minimal BLE peripheral host for one connection: HCI, L2CAP signalling, and the GATT server.
+///
+/// It touches no hardware. The main loop feeds it the HCI packets of the controller (`receive`) and
+/// sends the packets that it builds (`next`, `notify`). Packets are in H4 format, with the packet type
+/// in the first byte. No L2CAP PDU is larger than an ACL packet, so nothing is fragmented on the way out.
+///
+/// | Handle | Attribute                                        |
+/// | ------ | ------------------------------------------------ |
+/// | 1-5    | GAP service: device name (3), appearance (5)     |
+/// | 6      | GATT service                                     |
+/// | 7-12   | Progressor service: data point (9) with its      |
+/// |        | client configuration (10), control point (12)    |
+namespace ble
+
+// What `receive` reports to the main loop.
+pub const NONE: u8 = 0
+pub const CONNECTED: u8 = 1
+pub const DISCONNECTED: u8 = 2
+/// The control point was written: see `cmd` and `cmd_n`.
+pub const COMMAND: u8 = 3
+
+/// Largest ATT MTU: a notification of 30 samples takes 245 bytes, and an ACL packet holds 251.
+const MTU: u32 = 247
+const MIN_MTU: u32 = 23
+const COMMAND_MAX: u32 = 10
+
+/// Offset of the L2CAP payload in an ACL packet, and of the value in a notification.
+const PDU: u32 = 9
+pub const VALUE: u32 = 12
+
+const FAST_ADVERTISING_US: u64 = 30_000_000
+/// Time until a request for link parameters is repeated when it had no effect. One that collides with another
+/// procedure of the link layer fails, which is common right after connecting.
+const UPDATE_RETRY_US: u64 = 2_000_000
+/// Repetitions while the wanted parameters stay the same, as the central can also refuse them.
+const UPDATE_RETRIES: u32 = 2
+/// Replies to the peer that can wait. A peer sends one ATT request at a time, so more only comes from a faulty one.
+const REPLIES: u32 = 4
+const RETRY_US: u64 = 1_000_000
+
+// HCI commands, sent one at a time from the lowest bit up.
+const RESET: u32 = 0x0001
+const EVENT_MASK: u32 = 0x0002
+const LE_EVENT_MASK: u32 = 0x0004
+const BUFFER_SIZE: u32 = 0x0008
+const ADDRESS: u32 = 0x0010
+const ADV_OFF: u32 = 0x0020
+const ADV_PARAMS: u32 = 0x0040
+const ADV_DATA: u32 = 0x0080
+const SCAN_RESPONSE: u32 = 0x0100
+const ADV_ON: u32 = 0x0200
+const DATA_LENGTH: u32 = 0x0400
+const PHY: u32 = 0x0800
+const UPDATE: u32 = 0x1000
+const DISCONNECT: u32 = 0x2000
+
+const INIT: u32 = 0x001F
+const ADVERTISE: u32 = 0x03C0
+const LINK: u32 = 0x1C00
+
+const PRIMARY_SERVICE: u32 = 0x2800
+const CHARACTERISTIC: u32 = 0x2803
+const CLIENT_CONFIG: u32 = 0x2902
+/// Marks the 128-bit UUIDs, which only differ in their 16-bit part.
+const LONG: u32 = 0x10000
+const HANDLES: u32 = 12
+const TYPES: [u32; 13] = [0, 0x2800, 0x2803, 0x2A00, 0x2803, 0x2A01, 0x2800, 0x2800, 0x2803, 0x11702, 0x2902, 0x2803, 0x11703]
+const H_CLIENT_CONFIG: u32 = 10
+const H_CONTROL: u32 = 12
+
+const UUID: [u8; 16] = [0x57, 0xAD, 0xFE, 0x4F, 0xD3, 0x13, 0xCC, 0x9D, 0xC9, 0x40, 0xA6, 0x1E, 0x01, 0x17, 0x4E, 0x7E]
+
+// ATT error codes.
+const INVALID_HANDLE: u8 = 0x01
+const READ_NOT_PERMITTED: u8 = 0x02
+const WRITE_NOT_PERMITTED: u8 = 0x03
+const INVALID_PDU: u8 = 0x04
+const NOT_SUPPORTED: u8 = 0x06
+const INVALID_OFFSET: u8 = 0x07
+const NOT_FOUND: u8 = 0x0A
+const INVALID_LENGTH: u8 = 0x0D
+
+/// An HCI packet. The space past 256 bytes lets a value overshoot the MTU before it is cut.
+@repr(C)
+pub struct Packet { b: [u8; 288], n: u32 }
+
+@repr(C)
+pub struct Host {
+    todo: u32
+    /// The command that waits for its completion event, or 0.
+    sent: u32
+    /// The controller or the host failed for good; only a reset helps.
+    fault: bool
+
+    slow: bool
+    /// When to switch to slow advertising, or to retry a failed start or link update. 0 for never.
+    timer: u64
+
+    connected: bool
+    closing: bool
+    handle: u32
+    mtu: u32
+    subscribed: bool
+    /// Connection parameters in use: short intervals while measuring.
+    fast: bool
+    updating: bool
+    signal_update: bool
+    /// Repeated requests for the current parameters.
+    retries: u32
+
+    acl_max: u32
+    acl_total: u32
+    /// ACL packets that the controller can take now.
+    credits: u32
+
+    rx: Packet
+    /// The reply being built, then the finished ones that wait to be sent.
+    rsp: Packet
+    replies: [Packet; 4]
+    reply_head: u32
+    reply_len: u32
+    cmd: [u8; 12]
+    cmd_n: u32
+}
+
+pub fn Host.init(mut h: Host) { h.todo = INIT | ADVERTISE }
+
+// --- Packets ---
+
+pub fn Packet.put(mut p: Packet, v: u32) {
+    p.b[p.n] = v.to_u8()
+    p.n += 1
+}
+
+pub fn Packet.put32(mut p: Packet, v: u32) { for i in 0u32..4 { p.put(v >> 8 * i) } }
+
+priv fn Packet.put16(mut p: Packet, v: u32) {
+    p.put(v)
+    p.put(v >> 8)
+}
+
+priv fn Packet.zeros(mut p: Packet, n: u32) { for _i in 0..n { p.put(0) } }
+
+priv fn Packet.get16(p: Packet, i: u32) -> u32 { p.b[i].to_u32() | p.b[i + 1].to_u32() << 8 }
+
+priv fn Packet.put_uuid(mut p: Packet, id: u32) {
+    for i in 0u32..16 { p.put(if i == 12 { id } else { UUID[i].to_u32() }) }
+}
+
+priv fn Packet.put_name(mut p: Packet) {
+    for i in 0u64..config.DEVICE_NAME.len() { p.put(config.DEVICE_NAME.byte(i).to_u32()) }
+}
+
+/// Fills in the headers of an ACL packet whose payload starts at `PDU`.
+priv fn Packet.finish(mut p: Packet, handle: u32, cid: u32) {
+    let n = p.n
+    p.n = 0
+    p.put(2)
+    p.put16(handle)
+    p.put16(n - 5)
+    p.put16(n - PDU)
+    p.put16(cid)
+    p.n = n
+}
+
+// --- Commands ---
+
+/// Asks for short connection intervals while measuring, and for long ones with latency otherwise.
+pub fn Host.set_measuring(mut h: Host, measuring: bool) {
+    if !h.connected || h.fast == measuring { return }
+    h.fast = measuring
+    h.retries = 0
+    h.timer = 0
+    h.todo |= UPDATE
+}
+
+/// Closes the link, once: the controller refuses to do so again.
+pub fn Host.disconnect(mut h: Host) {
+    if !h.connected || h.closing { return }
+    h.closing = true
+    h.todo |= DISCONNECT
+}
+
+pub fn Host.advertise(mut h: Host) {
+    h.slow = false
+    h.timer = 0
+    h.todo = h.todo & INIT | ADVERTISE
+}
+
+/// Runs the timer once `now` reaches it.
+pub fn Host.tick(mut h: Host, now: u64) {
+    if h.timer == 0 || now < h.timer { return }
+    h.timer = 0
+    if h.connected {
+        h.todo |= UPDATE
+        return
+    }
+    if h.todo & ADV_ON != 0 { return }
+    if h.slow {
+        h.advertise()
+    } else {
+        h.slow = true
+        h.todo |= ADV_OFF | ADV_PARAMS | ADV_ON
+    }
+}
+
+priv fn Packet.command(mut p: Packet, opcode: u32) {
+    p.n = 0
+    p.put(1)
+    p.put16(opcode)
+    p.put(0)
+}
+
+/// Connection interval range, latency and supervision timeout.
+priv fn Packet.put_params(mut p: Packet, fast: bool) {
+    p.put16(if fast { 12 } else { 24 })
+    p.put16(if fast { 12 } else { 40 })
+    p.put16(if fast { 0 } else { 4 })
+    p.put16(400)
+}
+
+priv fn Host.build(mut h: Host, bit: u32, mut p: Packet) {
+    if bit == RESET {
+        p.command(0x0C03)
+    } else if bit == EVENT_MASK {
+        // Disconnection complete, hardware error and LE events.
+        p.command(0x0C01)
+        p.put16(0x8010)
+        p.zeros(5)
+        p.put(0x20)
+    } else if bit == LE_EVENT_MASK {
+        // Connection complete (also enhanced) and connection update complete.
+        p.command(0x2001)
+        p.put16(0x0205)
+        p.zeros(6)
+    } else if bit == BUFFER_SIZE {
+        p.command(0x2002)
+    } else if bit == ADDRESS {
+        // A random static address: the end of the name, with the two highest bits set.
+        p.command(0x2005)
+        let len = config.DEVICE_NAME.len()
+        let from: u64 = if len > 6 { len - 6 } else { 0 }
+        for i in 0u64..6 {
+            let c: u32 = if from + i < len { config.DEVICE_NAME.byte(from + i).to_u32() } else { 0 }
+            p.put(if i == 5 { c | 0xC0 } else { c })
+        }
+    } else if bit == ADV_OFF || bit == ADV_ON {
+        p.command(0x200A)
+        p.put(if bit == ADV_ON { 1 } else { 0 })
+    } else if bit == ADV_PARAMS {
+        // 20 ms, then 1022.5 ms. Connectable and scannable, random address, all channels.
+        p.command(0x2006)
+        let interval: u32 = if h.slow { 1636 } else { 32 }
+        p.put16(interval)
+        p.put16(interval)
+        p.put(0)
+        p.put(1)
+        p.zeros(7)
+        p.put(7)
+        p.put(0)
+    } else if bit == ADV_DATA {
+        // Flags (general discoverable, no BR/EDR) and the complete name.
+        let len = config.DEVICE_NAME.len().to_u32()
+        p.command(0x2008)
+        p.put(len + 5)
+        p.put(2)
+        p.put(0x01)
+        p.put(0x06)
+        p.put(len + 1)
+        p.put(0x09)
+        p.put_name()
+        p.zeros(26 - len)
+    } else if bit == SCAN_RESPONSE {
+        // Complete list of 128-bit service UUIDs.
+        p.command(0x2009)
+        p.put(18)
+        p.put(17)
+        p.put(0x07)
+        p.put_uuid(0x01)
+        p.zeros(13)
+    } else if bit == DATA_LENGTH {
+        p.command(0x2022)
+        p.put16(h.handle)
+        p.put16(251)
+        p.put16(2120)
+    } else if bit == PHY {
+        p.command(0x2032)
+        p.put16(h.handle)
+        p.put(0)
+        p.put(2)
+        p.put(2)
+        p.put16(0)
+    } else if bit == UPDATE {
+        p.command(0x2013)
+        p.put16(h.handle)
+        p.put_params(h.fast)
+        p.zeros(4)
+    } else {
+        // Remote user terminated the connection.
+        p.command(0x0406)
+        p.put16(h.handle)
+        p.put(0x13)
+    }
+    p.b[3] = (p.n - 4).to_u8()
+}
+
+/// Builds the next packet for the controller: replies to the peer first, then commands.
+/// Returns false when there is nothing to send.
+pub fn Host.next(mut h: Host, mut p: Packet) -> bool {
+    if h.connected && h.credits > 0 {
+        if h.reply_len != 0 {
+            let r = h.reply_head
+            p.n = h.replies[r].n
+            for i in 0..p.n { p.b[i] = h.replies[r].b[i] }
+            h.reply_head = (r + 1) % REPLIES
+            h.reply_len -= 1
+            h.credits -= 1
+            return true
+        }
+        if h.signal_update {
+            h.signal_update = false
+            p.n = PDU
+            p.put(0x12)
+            p.put(1)
+            p.put16(8)
+            p.put_params(h.fast)
+            p.finish(h.handle, 5)
+            h.credits -= 1
+            return true
+        }
+    }
+    if h.sent != 0 { return false }
+    let todo = if h.updating { h.todo & ~UPDATE } else { h.todo }
+    if todo == 0 { return false }
+    let bit = todo ^ (todo & (todo - 1))
+    h.todo ^= bit
+    h.sent = bit
+    h.build(bit, mut p)
+    true
+}
+
+/// Whether a notification can be sent now. Two ACL packets stay free for replies.
+pub fn Host.can_notify(h: Host) -> bool { h.connected && h.credits > 2 }
+
+/// Completes a data point notification whose value was put from offset `VALUE` on.
+pub fn Host.notify(mut h: Host, mut p: Packet) {
+    p.b[9] = 0x1B
+    p.b[10] = 9
+    p.b[11] = 0
+    p.finish(h.handle, 4)
+    h.credits -= 1
+}
+
+// --- Events ---
+
+/// Handles a packet of the controller.
+pub fn Host.receive(mut h: Host, p: Packet, now: u64) -> u8 {
+    if p.b[0] == 4 { return h.event(p, now) }
+    if p.b[0] == 2 { return h.acl(p) }
+    NONE
+}
+
+priv fn Host.event(mut h: Host, p: Packet, now: u64) -> u8 {
+    let code = p.b[1]
+    if code == 0x0E {
+        // Command complete. Opcode 0 only reports command credits.
+        if p.get16(4) != 0 { h.completed(p.b[6], p, now) }
+    } else if code == 0x0F {
+        if p.get16(5) != 0 { h.completed(p.b[3], p, now) }
+    } else if code == 0x13 {
+        let n = p.b[3].to_u32()
+        for i in 0..n {
+            if h.connected && p.get16(4 + 4 * i) & 0xFFF == h.handle {
+                h.credits += p.get16(6 + 4 * i)
+                if h.credits > h.acl_total { h.credits = h.acl_total }
+            }
+        }
+    } else if code == 0x05 {
+        if p.b[3] == 0 && h.connected {
+            h.connected = false
+            h.advertise()
+            return DISCONNECTED
+        }
+    } else if code == 0x10 {
+        h.fault = true
+    } else if code == 0x3E {
+        return h.le_event(p, now)
+    }
+    NONE
+}
+
+priv fn Host.le_event(mut h: Host, p: Packet, now: u64) -> u8 {
+    let kind = p.b[3]
+    let status = p.b[4]
+    if kind == 0x01 || kind == 0x0A {
+        if status != 0 {
+            h.advertise()
+            return NONE
+        }
+        h.connected = true
+        h.closing = false
+        h.handle = p.get16(5) & 0xFFF
+        h.mtu = MIN_MTU
+        h.subscribed = false
+        h.fast = false
+        h.updating = false
+        h.signal_update = false
+        h.retries = 0
+        h.credits = h.acl_total
+        h.rx.n = 0
+        h.reply_len = 0
+        h.timer = 0
+        h.todo = LINK
+        return CONNECTED
+    }
+    if kind == 0x03 {
+        h.updating = false
+        // The central does not support the link layer procedure.
+        if status == 0x1A { h.signal_update = true }
+        h.check_update(status == 0 && h.fits(p.get16(7), p.get16(9)), now)
+    }
+    NONE
+}
+
+/// Whether an interval and a latency are what `put_params` asks for.
+priv fn Host.fits(h: Host, interval: u32, latency: u32) -> bool {
+    if h.fast { interval == 12 && latency == 0 } else { interval >= 24 && interval <= 40 && latency == 4 }
+}
+
+/// Plans to repeat an update that did not bring the wanted parameters, unless a new one waits already.
+priv fn Host.check_update(mut h: Host, done: bool, now: u64) {
+    if !h.connected || h.todo & UPDATE != 0 { return }
+    h.timer = 0
+    if done || h.retries == UPDATE_RETRIES { return }
+    h.retries += 1
+    h.timer = now + UPDATE_RETRY_US
+}
+
+priv fn Host.completed(mut h: Host, status: u8, p: Packet, now: u64) {
+    let bit = h.sent
+    h.sent = 0
+    if status != 0 {
+        if bit & INIT != 0 { h.fault = true }
+        if bit == UPDATE {
+            h.signal_update = true
+            h.check_update(false, now)
+        }
+        if bit & ADVERTISE != 0 && !h.connected {
+            // `slow` makes the timer start over with fast advertising.
+            h.todo &= ~ADVERTISE
+            h.slow = true
+            h.timer = now + RETRY_US
+        }
+        return
+    }
+    if bit == BUFFER_SIZE {
+        h.acl_max = p.get16(7)
+        h.acl_total = p.b[9].to_u32()
+        if h.acl_max < 27 || h.acl_total < 3 { h.fault = true }
+    } else if bit == ADV_ON {
+        if !h.slow && !h.connected { h.timer = now + FAST_ADVERTISING_US }
+    } else if bit == UPDATE {
+        h.updating = true
+    }
+}
+
+// --- L2CAP ---
+
+priv fn Host.acl(mut h: Host, p: Packet) -> u8 {
+    let head = p.get16(1)
+    if !h.connected || head & 0xFFF != h.handle { return NONE }
+    // Continuation fragments follow a first one.
+    if (head >> 12) & 3 != 1 { h.rx.n = 0 } else if h.rx.n == 0 { return NONE }
+    for i in 5..p.n {
+        if h.rx.n == 256 { return NONE }
+        h.rx.put(p.b[i].to_u32())
+    }
+    if h.rx.n < 4 { return NONE }
+    let end = h.rx.get16(0) + 4
+    if h.rx.n < end { return NONE }
+    let cid = h.rx.get16(2)
+    let event = NONE
+    h.rsp.n = PDU
+    if end > 4 {
+        if cid == 4 {
+            event = h.att(end)
+        } else if cid == 5 {
+            // Only a parameter update response (or a reject) is expected here.
+            let code = h.rx.b[4]
+            if code != 0x13 && code != 0x01 && end > 5 {
+                h.rsp.put(0x01)
+                h.rsp.put(h.rx.b[5].to_u32())
+                h.rsp.put16(2)
+                h.rsp.put16(0)
+            }
+        } else if cid == 6 && h.rx.b[4] == 0x01 {
+            // Pairing is not supported.
+            h.rsp.put16(0x0505)
+        }
+    }
+    h.rx.n = 0
+    if h.rsp.n != PDU && h.reply_len < REPLIES {
+        h.rsp.finish(h.handle, cid)
+        let r = (h.reply_head + h.reply_len) % REPLIES
+        h.replies[r].n = h.rsp.n
+        for i in 0..h.rsp.n { h.replies[r].b[i] = h.rsp.b[i] }
+        h.reply_len += 1
+    }
+    event
+}
+
+// --- ATT ---
+
+priv fn Host.error(mut h: Host, handle: u32, code: u8) {
+    h.rsp.n = PDU
+    h.rsp.put(1)
+    h.rsp.put(h.rx.b[4].to_u32())
+    h.rsp.put16(handle)
+    h.rsp.put(code.to_u32())
+}
+
+priv fn readable(handle: u32) -> bool { TYPES[handle] & LONG == 0 }
+
+/// Last handle of the service that starts at `handle`.
+priv fn group_end(handle: u32) -> u32 { if handle == 1 { 5 } else if handle == 6 { 6 } else { 0xFFFF } }
+
+/// Appends the value of an attribute from `offset` on, within the MTU. Returns its whole length.
+priv fn Host.put_value(mut h: Host, handle: u32, offset: u32) -> u32 {
+    let at = h.rsp.n
+    if handle == 1 {
+        h.rsp.put16(0x1800)
+    } else if handle == 2 {
+        h.rsp.put(0x02)
+        h.rsp.put16(3)
+        h.rsp.put16(0x2A00)
+    } else if handle == 3 {
+        h.rsp.put_name()
+    } else if handle == 4 {
+        h.rsp.put(0x02)
+        h.rsp.put16(5)
+        h.rsp.put16(0x2A01)
+    } else if handle == 5 {
+        h.rsp.put16(0)
+    } else if handle == 6 {
+        h.rsp.put16(0x1801)
+    } else if handle == 7 {
+        h.rsp.put_uuid(0x01)
+    } else if handle == 8 {
+        // Notify.
+        h.rsp.put(0x10)
+        h.rsp.put16(9)
+        h.rsp.put_uuid(0x02)
+    } else if handle == H_CLIENT_CONFIG {
+        h.rsp.put16(if h.subscribed { 1 } else { 0 })
+    } else if handle == 11 {
+        // Write, with or without response.
+        h.rsp.put(0x0C)
+        h.rsp.put16(12)
+        h.rsp.put_uuid(0x03)
+    }
+    let full = h.rsp.n - at
+    h.rsp.n = at
+    for i in offset..full {
+        if h.rsp.n == PDU + h.mtu { break }
+        h.rsp.put(h.rsp.b[at + i].to_u32())
+    }
+    full
+}
+
+/// Handles the ATT PDU at bytes 4 to `end` of `rx`.
+priv fn Host.att(mut h: Host, end: u32) -> u8 {
+    let op = h.rx.b[4]
+    let n = end - 4
+    if op == 0x52 || op == 0x12 {
+        if n < 3 { return h.malformed() }
+        return h.write(end, op == 0x12)
+    }
+    if op == 0x02 {
+        if n != 3 { return h.malformed() }
+        let theirs = h.rx.get16(5)
+        let ours = if h.acl_max < MTU + 4 { h.acl_max - 4 } else { MTU }
+        h.rsp.put(0x03)
+        h.rsp.put16(ours)
+        h.mtu = if theirs < MIN_MTU { MIN_MTU } else if theirs < ours { theirs } else { ours }
+    } else if op == 0x0A || op == 0x0C {
+        if n != (if op == 0x0A { 3 } else { 5 }) { return h.malformed() }
+        let handle = h.rx.get16(5)
+        let offset: u32 = if op == 0x0C { h.rx.get16(7) } else { 0 }
+        if handle == 0 || handle > HANDLES {
+            h.error(handle, NOT_FOUND)
+        } else if !readable(handle) {
+            h.error(handle, READ_NOT_PERMITTED)
+        } else {
+            h.rsp.put(op.to_u32() + 1)
+            if h.put_value(handle, offset) < offset { h.error(handle, INVALID_OFFSET) }
+        }
+    } else if op == 0x04 || op == 0x06 || op == 0x08 || op == 0x10 {
+        if n < 5 { return h.malformed() }
+        let start = h.rx.get16(5)
+        let last = h.rx.get16(7)
+        if start == 0 || start > last {
+            h.error(start, INVALID_HANDLE)
+        } else {
+            h.discover(op, start, if last > HANDLES { HANDLES } else { last }, end)
+        }
+    } else if op & 0x40 == 0 && op != 0x1E {
+        // Unknown requests get an error; commands and confirmations do not.
+        h.error(0, NOT_SUPPORTED)
+    }
+    NONE
+}
+
+priv fn Host.malformed(mut h: Host) -> u8 {
+    if h.rx.b[4] & 0x40 == 0 { h.error(0, INVALID_PDU) }
+    NONE
+}
+
+priv fn Host.write(mut h: Host, end: u32, respond: bool) -> u8 {
+    let handle = h.rx.get16(5)
+    let n = end - 7
+    let event = NONE
+    let code: u8 = 0
+    if handle == H_CONTROL {
+        if n > COMMAND_MAX {
+            code = INVALID_LENGTH
+        } else {
+            for i in 0..n { h.cmd[i] = h.rx.b[7 + i] }
+            h.cmd_n = n
+            event = COMMAND
+        }
+    } else if handle == H_CLIENT_CONFIG {
+        if n == 0 || n > 2 { code = INVALID_LENGTH } else { h.subscribed = h.rx.b[7] & 1 != 0 }
+    } else {
+        code = if handle == 0 || handle > HANDLES { NOT_FOUND } else { WRITE_NOT_PERMITTED }
+    }
+    if respond { if code == 0 { h.rsp.put(0x13) } else { h.error(handle, code) } }
+    event
+}
+
+/// The attribute type at bytes 9 to `end` of `rx`: 16-bit, or one of the 128-bit UUIDs of this table.
+priv fn Host.requested_type(h: Host, end: u32) -> u32 {
+    if end == 11 { return h.rx.get16(9) }
+    if end != 25 { return 0 }
+    for i in 0u32..16 { if i != 12 && h.rx.b[9 + i] != UUID[i] { return 0 } }
+    LONG | 0x1700 | h.rx.b[21].to_u32()
+}
+
+/// Find information (0x04), find by type value (0x06), read by type (0x08) and by group type (0x10).
+priv fn Host.discover(mut h: Host, op: u8, start: u32, last: u32, end: u32) {
+    let room = PDU + h.mtu
+    let want: u32 = if op == 0x04 { 0 } else if op == 0x06 { h.rx.get16(9) } else { h.requested_type(end) }
+    // Length of the entries so far: a response only holds entries of one length.
+    let size: u32 = 0
+    h.rsp.put(op.to_u32() + 1)
+    if op != 0x06 { h.rsp.put(0) }
+    for handle in start..=last {
+        let kind = TYPES[handle]
+        let at = h.rsp.n
+        if op == 0x04 {
+            let entry: u32 = if kind & LONG != 0 { 18 } else { 4 }
+            if size != 0 && size != entry || at + entry > room { break }
+            size = entry
+            h.rsp.put16(handle)
+            if entry == 4 { h.rsp.put16(kind) } else { h.rsp.put_uuid(kind) }
+        } else if op == 0x06 {
+            if kind != want || kind != PRIMARY_SERVICE { continue }
+            // Compare the value through the response buffer.
+            let full = h.put_value(handle, 0)
+            let same = full == end - 11 && h.rsp.n == at + full
+            if same { for i in 0..full { if h.rsp.b[at + i] != h.rx.b[11 + i] { same = false } } }
+            h.rsp.n = at
+            if !same { continue }
+            if at + 4 > room { break }
+            size = 4
+            h.rsp.put16(handle)
+            h.rsp.put16(group_end(handle))
+        } else {
+            if kind != want { continue }
+            let group = op == 0x10
+            if group && kind != PRIMARY_SERVICE { break }
+            if !readable(handle) {
+                if size == 0 {
+                    h.error(handle, READ_NOT_PERMITTED)
+                    return
+                }
+                break
+            }
+            if at + 4 > room { break }
+            h.rsp.put16(handle)
+            if group { h.rsp.put16(group_end(handle)) }
+            let head = h.rsp.n
+            let full = h.put_value(handle, 0)
+            let cut = h.rsp.n - head < full
+            let entry = h.rsp.n - at
+            // Only the first entry may be cut short.
+            if size != 0 && (cut || size != entry) {
+                h.rsp.n = at
+                break
+            }
+            size = entry
+            if cut { break }
+        }
+    }
+    if size == 0 {
+        h.error(start, NOT_FOUND)
+        return
+    }
+    if op == 0x04 {
+        h.rsp.b[PDU + 1] = if size == 4 { 1 } else { 2 }
+    } else if op != 0x06 {
+        h.rsp.b[PDU + 1] = size.to_u8()
+    }
+}

@@ -83,6 +83,8 @@ The calibration models, their fitting, the flash record and their BLE commands l
 cargo test-host
 ```
 
+An experimental rewrite of this firmware in [Blood](https://blood-lang.org/) is in [`blood`](blood/README.md).
+
 ## Contributing
 Contributions are welcome! Feel free to:
 - Submit PRs for bug fixes or new features

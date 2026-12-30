@@ -1,0 +1,71 @@
+/// The ring of samples, the fuel gauge conversions, and the simulated load cell.
+namespace cell_tests
+
+fn ring() -> cell.Ring { cell.Ring { kg: [0.0; 2400], time: [0; 2400], head: 0, len: 0, committed: 0 } }
+
+fn fill(mut r: cell.Ring, from: u32, to: u32, batch: u32) { for i in from..to { r.push(i.to_f32(), i, batch) } }
+
+test "ring sends only whole batches until a commit" {
+    let r = ring()
+    fill(mut r, 0, 14, 15)
+    assert r.committed == 0
+    fill(mut r, 14, 15, 15)
+    assert r.committed == 15
+    fill(mut r, 15, 20, 15)
+    assert r.committed == 15
+    r.commit()
+    assert r.committed == 20
+    r.drop(15)
+    assert r.len == 5 && r.committed == 5 && r.time[r.head] == 15
+}
+
+test "a full ring drops the oldest samples and keeps their order" {
+    let r = ring()
+    fill(mut r, 0, 5000, 15)
+    assert r.len <= 2400 && r.len > 2400 - 31
+    assert r.committed <= r.len
+    let first = 5000 - r.len
+    for i in 0..r.len {
+        let at = (r.head + i) % 2400
+        assert r.time[at] == first + i
+        assert r.kg[at] == (first + i).to_f32()
+    }
+    r.clear()
+    assert r.len == 0 && r.committed == 0
+}
+
+test "gauge readings" {
+    assert gauge.millivolts(0) == 0
+    // 3.7 V and 4.2 V in steps of 78.125 µV.
+    assert gauge.millivolts(47360) == 3700
+    assert gauge.millivolts(53760) == 4200
+    assert gauge.percent(0) == 0
+    assert gauge.percent(127) == 0
+    assert gauge.percent(128) == 1
+    assert gauge.percent(50 * 256) == 50
+    assert gauge.percent(100 * 256) == 100
+    assert gauge.percent(0xFFFF) == 100
+}
+
+test "the simulated load is continuous and repeats its pulls" {
+    let last: f32 = 0.0
+    let peak: f32 = 0.0
+    for i in 0u64..4250 {
+        let kg = mock.load(i * 10_000)
+        assert kg >= 0.0 && kg <= 30.0
+        assert (kg - last).abs() < 0.5
+        if kg > peak { peak = kg }
+        last = kg
+    }
+    assert peak > 29.9
+    assert mock.load(5_500_000) == mock.load(5_500_000 + 5 * 8_500_000)
+}
+
+test "the default calibration reads the simulated load" {
+    let c = cal.Curve.from_factor(cal.DEFAULT_FACTOR)
+    let tare_kg = c.kg(0.0)
+    for i in 0u64..85 {
+        let at = i * 100_000
+        assert (c.net_kg(mock.code(at), 0, 0.0, tare_kg) - mock.load(at)).abs() < 0.001
+    }
+}

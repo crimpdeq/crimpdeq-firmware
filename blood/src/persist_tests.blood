@@ -1,0 +1,126 @@
+/// The flash record: round trips, the log of slots, migration and damaged records.
+namespace persist_tests
+
+struct Sector { s: [persist.Slot; 16] }
+
+fn erased() -> Sector { Sector { s: [persist.Slot { w: [0xFFFF_FFFF; 64] }; 16] } }
+
+fn Sector.scan(s: Sector) -> persist.Scan {
+    let x = persist.Scan.new()
+    for i in 0u32..16 { x.visit(i, s.s[i]) }
+    x
+}
+
+/// Writes with NOR flash semantics: an erase sets every bit, a write only clears bits.
+fn Sector.store(mut s: Sector, r: cal.Record, words: u32) -> u32 {
+    let x = s.scan()
+    let slot = x.next_slot
+    if slot >= persist.SLOTS {
+        s = erased()
+        slot = 0
+    }
+    let image = persist.encode(r, x.sequence + 1)
+    for i in 0..words { s.s[slot].w[i] &= image.w[i] }
+    slot
+}
+
+fn same(a: cal.Record, b: cal.Record) -> bool {
+    let x = persist.encode(a, 0)
+    let y = persist.encode(b, 0)
+    for i in 0u32..64 { if x.w[i] != y.w[i] { return false } }
+    true
+}
+
+fn sample(model: u8) -> cal.Record {
+    let r = cal_tests.record(cal_tests.session(-3000.0, -1.0), 16)
+    assert r.select_model(model).status == cal.APPLIED
+    r
+}
+
+fn legacy(version: u32, factor: f32) -> Sector {
+    let s = erased()
+    let v = factor.to_bits()
+    s.s[0].w[0] = 0x4344_5146
+    s.s[0].w[1] = version
+    s.s[0].w[2] = v
+    s.s[0].w[3] = 0x4344_5146 ^ version ^ v ^ 0xA5A5_5A5A
+    s
+}
+
+test "round trips every kind of record" {
+    for m in 0u32..3 {
+        let r = sample(m.to_u8())
+        let back = cal.Record.new()
+        assert persist.decode(persist.encode(r, 7), mut back)
+        assert same(r, back)
+        assert back.curve.kg(-90000.0) == r.curve.kg(-90000.0)
+        while r.pending == cal.OK {
+            let _o = r.remove_point(0)
+        }
+        assert persist.decode(persist.encode(r, 7), mut back)
+        assert same(r, back) && back.pending == r.pending
+    }
+    let d = cal.Record.new()
+    d.curve = cal.Curve.from_factor(0.0812)
+    let back = cal.Record.new()
+    assert persist.decode(persist.encode(d, 7), mut back)
+    assert same(d, back)
+}
+
+test "the CRC is the IEEE one" {
+    // CRC-32 of eight 0x00 bytes.
+    assert persist.crc32(persist.Slot { w: [0; 64] }, 2) == 0x6522DF69
+}
+
+test "migrates a factor of earlier firmware" {
+    let s = legacy(2, 0.0923)
+    assert s.scan().record.curve.c[0] == 0.0923
+    assert !s.scan().found
+    assert s.store(s.scan().record, 64) == 1
+    assert s.scan().found && s.scan().sequence == 1 && s.scan().record.curve.c[0] == 0.0923
+    assert legacy(1, 0.0923).scan().record.curve.c[0] == cal.DEFAULT_FACTOR
+    assert legacy(2, 50.0).scan().record.curve.c[0] == cal.DEFAULT_FACTOR
+}
+
+test "appends until the log is full" {
+    let s = erased()
+    assert s.scan().next_slot == 0
+    for i in 0u32..16 { assert s.store(sample((i % 3).to_u8()), 64) == i }
+    assert s.scan().next_slot == 16
+    let r = sample(2)
+    assert s.store(r, 64) == 0
+    let x = s.scan()
+    assert x.sequence == 17 && x.next_slot == 1 && same(x.record, r)
+}
+
+test "an interrupted write keeps the previous record" {
+    let s = erased()
+    let a = sample(1)
+    let b = sample(2)
+    assert s.store(a, 64) == 0
+    assert s.store(b, 25) == 1
+    assert same(s.scan().record, a)
+    assert s.store(b, 64) == 2
+    assert same(s.scan().record, b)
+}
+
+test "a corrupt record falls back to an older one" {
+    let s = erased()
+    let a = sample(0)
+    let _i = s.store(a, 64)
+    let _j = s.store(sample(2), 64)
+    s.s[1].w[15] ^= 0x10
+    assert same(s.scan().record, a)
+    s.s[0].w[15] ^= 0x10
+    assert same(s.scan().record, cal.Record.new())
+}
+
+test "rejects unsupported and invalid records" {
+    let r = sample(2)
+    let back = cal.Record.new()
+    let newer = persist.encode(r, 7)
+    newer.w[1] = 4
+    assert !persist.decode(newer, mut back)
+    r.curve.c[1] = -r.curve.c[1]
+    assert !persist.decode(persist.encode(r, 1), mut back)
+}

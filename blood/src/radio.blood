@@ -1,0 +1,181 @@
+/// The BLE controller library and the PHY: start, HCI output, and modem sleep.
+///
+/// The controller sleeps between radio events. It then turns the PHY off through the `cb_sleep_*` and
+/// `cb_wake_*` functions, and `sleep` may stop the chip until the controller wakes up.
+namespace radio
+
+const PHY_ON: u32 = 1
+const CALIBRATED: u32 = 2
+
+/// Clocks of the PHY, and of everything else that the radio needs, in WIFI_CLK_EN.
+const PHY_CLOCKS: u32 = 0x0078_078F
+const RADIO_CLOCKS: u32 = 0x00FB_9FCF & ~(1 << 5)
+
+/// Starts the controller. Any failure restarts the chip.
+pub fn init() needs { hw.Hw } {
+    // Power up the MAC and baseband of BLE and Wi-Fi, which share the PHY.
+    hw.clear(hw.RTC + 0x88, 1 << 17 | 1 << 11)
+    hw.Hw.delay_us(10)
+    hw.set(hw.APB_CTRL + 0x18, 0x2A1F)
+    hw.clear(hw.APB_CTRL + 0x18, 0x2A1F)
+    hw.clear(hw.RTC + 0x8C, 1 << 28 | 1 << 22)
+    hw.edit(hw.APB_CTRL + 0x14, 1 << 5, RADIO_CLOCKS)
+
+    // Time the sleep of the controller with the crystal, divided to 1 MHz.
+    let failed = hw.Hw.bt_clock_select(0) & 0xFF == 0 || hw.Hw.bt_clock_div(40) & 0xFF == 0
+    hw.Hw.bt_rom_data_init()
+    failed = failed || hw.Hw.bt_osi_register(hw.Hw.osi()) != 0 || hw.Hw.bt_init(hw.Hw.bt_config()) != 0
+    if failed { kernel.restart() }
+    phy_on()
+    hw.Hw.bt_coex_init()
+    let _e = hw.Hw.bt_enable(1)
+    hw.Hw.bt_enable_sleep(1)
+    let _r = hw.Hw.hci_register(hw.Hw.vhci())
+}
+
+/// Whether the controller can take a packet.
+pub fn ready() -> bool needs { hw.Hw } { kernel.get(kernel.SENDING) == 0 && hw.Hw.hci_ready() & 0xFF != 0 }
+
+/// Sends a packet, once `ready`. The controller reads the copy at `Hw.tx()` until `SENDING` clears.
+pub fn send(p: ble.Packet) needs { hw.Hw } {
+    hw.Hw.store_packet(hw.Hw.tx(), p, p.n)
+    kernel.put(kernel.SENDING, 1)
+    hw.Hw.bt_waking(1)
+    if hw.Hw.bt_awake() & 0xFF == 0 { hw.Hw.bt_wake() }
+    hw.Hw.hci_send(hw.Hw.tx(), p.n)
+    hw.Hw.bt_waking(0)
+}
+
+// --- PHY ---
+
+fn phy_on() needs { hw.Hw } {
+    let state = kernel.get(kernel.PHY)
+    if state & PHY_ON != 0 { return }
+    hw.set(hw.APB_CTRL + 0x14, PHY_CLOCKS)
+    if state & CALIBRATED == 0 {
+        hw.Hw.phy_param(1)
+        hw.Hw.phy_usb(1)
+        // Mode 2 is a full calibration.
+        let _r = hw.Hw.phy_start(hw.Hw.phy_init(), hw.Hw.phy_cal(), 2)
+    } else {
+        hw.Hw.phy_wake()
+        hw.Hw.phy_backup(0, hw.Hw.phy_regs())
+    }
+    kernel.put(kernel.PHY, PHY_ON | CALIBRATED)
+}
+
+fn phy_off() needs { hw.Hw } {
+    if kernel.get(kernel.PHY) & PHY_ON == 0 { return }
+    hw.Hw.phy_backup(1, hw.Hw.phy_regs())
+    hw.Hw.phy_close()
+    hw.Hw.phy_tsens_off()
+    hw.Hw.phy_hop_wait()
+    hw.clear(hw.APB_CTRL + 0x14, PHY_CLOCKS)
+    kernel.put(kernel.PHY, CALIBRATED)
+}
+
+@c_fn("phy_enter_critical", signal_safe: true)
+pub fn phy_enter_critical() -> u32 needs { hw.Hw } { hw.Hw.irq_off() }
+
+@c_fn("phy_exit_critical", signal_safe: true)
+pub fn phy_exit_critical(irq: u32) -> u32 needs { hw.Hw } {
+    hw.Hw.irq_restore(irq)
+    0
+}
+
+// --- Modem sleep. One cycle of the low power clock is 1 µs, which the controller counts in half µs. ---
+
+@c_fn("cb_lp_to_hus", signal_safe: true)
+pub fn lp_to_hus(cycles: u32, _error: u32) -> u32 { cycles.wrapping_mul(2) }
+
+@c_fn("cb_hus_to_lp", signal_safe: true)
+pub fn hus_to_lp(us: u32) -> u32 { us >> 1 }
+
+/// Shortens a sleep of `slots` (of 625 µs) by the time to wake up. Returns 0 to refuse a short one.
+@c_fn("cb_sleep_check", signal_safe: true)
+pub fn sleep_check(slots: u32) -> u32 needs { hw.Hw } {
+    let n = hw.Hw.r32(slots)
+    if n.to_i32() < 24 { return 0 }
+    hw.Hw.w32(slots, n - 8)
+    1
+}
+
+/// Notes when the controller will wake up. The margin covers the drift of the slow clock, which times the
+/// light sleep.
+@c_fn("cb_sleep_1", signal_safe: true)
+pub fn sleep_1(us: u32) -> u32 needs { hw.Hw } {
+    let margin = (us.to_u64() * 7 / 100).to_u32()
+    if margin < 1800 { margin = 1800 }
+    let us_left = if us > margin { us - margin } else { 0 }
+    kernel.put64(kernel.CONTROLLER_WAKE, kernel.now() + us_left.to_u64())
+    0
+}
+
+@c_fn("cb_sleep_2", signal_safe: true)
+pub fn sleep_2() -> u32 needs { hw.Hw } {
+    phy_off()
+    0
+}
+
+@c_fn("cb_wake_3", signal_safe: true)
+pub fn wake_3() -> u32 needs { hw.Hw } {
+    kernel.put64(kernel.CONTROLLER_WAKE, 0)
+    phy_on()
+    while hw.Hw.bt_clock_sync() & 0xFF != 0 {}
+    0
+}
+
+@c_fn("cb_wake_request", signal_safe: true)
+pub fn wake_request() -> u32 needs { hw.Hw } {
+    if hw.Hw.bt_awake() & 0xFF != 0 { return 0 }
+    hw.Hw.bt_wake()
+    1
+}
+
+@c_fn("cb_bt_off", signal_safe: true)
+pub fn bt_off() -> u32 needs { hw.Hw } {
+    hw.set(hw.RTC + 0x8C, 1 << 22)
+    hw.set(hw.RTC + 0x88, 1 << 11)
+    0
+}
+
+@c_fn("cb_bt_on", signal_safe: true)
+pub fn bt_on() -> u32 needs { hw.Hw } {
+    hw.clear(hw.RTC + 0x88, 1 << 11)
+    hw.clear(hw.RTC + 0x8C, 1 << 22)
+    0
+}
+
+// --- Other services of the controller ---
+
+/// Installs the function tables of the features in the ROM of the controller.
+@c_fn("cb_rom_ready", signal_safe: true)
+pub fn rom_ready() -> u32 needs { hw.Hw } {
+    hw.Hw.rom_base()
+    hw.Hw.rom_42_adv()
+    hw.Hw.rom_ext_adv()
+    hw.Hw.rom_dtm()
+    hw.Hw.rom_scan()
+    hw.Hw.rom_ext_scan()
+    hw.Hw.rom_enc()
+    hw.Hw.rom_init()
+    hw.Hw.rom_con()
+    0
+}
+
+@c_fn("cb_rand", signal_safe: true)
+pub fn rand() -> u32 needs { hw.Hw } { hw.Hw.r32(hw.APB_CTRL + 0xB0) }
+
+/// The Bluetooth address: the factory MAC address plus 2.
+@c_fn("cb_mac", signal_safe: true)
+pub fn mac(to: u32) -> u32 needs { hw.Hw } {
+    let low = hw.Hw.r32(hw.EFUSE + 0x44)
+    let high = hw.Hw.r32(hw.EFUSE + 0x48)
+    hw.Hw.w8(to, high >> 8)
+    hw.Hw.w8(to + 1, high)
+    hw.Hw.w8(to + 2, low >> 24)
+    hw.Hw.w8(to + 3, low >> 16)
+    hw.Hw.w8(to + 4, low >> 8)
+    hw.Hw.w8(to + 5, low.wrapping_add(2))
+    0
+}

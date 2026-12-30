@@ -1,0 +1,191 @@
+/// The MAX17048 fuel gauge, on an I2C bus of plain open-drain pins: SDA 6, SCL 7, alert 10.
+///
+/// The gauge hibernates between readings. A low reading is confirmed by a second one with hibernate off,
+/// to ignore load transients, before the device warns the client and goes to sleep.
+namespace gauge
+
+const SDA: u32 = 6
+const SCL: u32 = 7
+const ALERT: u32 = 10
+
+/// Addresses with the write and the read bit.
+const WRITE: u32 = 0x6C
+const READ: u32 = 0x6D
+
+// Registers.
+const VCELL: u32 = 0x02
+const SOC: u32 = 0x04
+const MODE: u32 = 0x06
+const HIBERNATE: u32 = 0x0A
+const CHARGE_RATE: u32 = 0x16
+
+/// Hibernate after 6 min below 26.6 %/h, which the device stays under, and leave it on a 60 mV step.
+const HIBERNATE_DEFAULT: u32 = 0x8030
+
+const SECOND: u64 = 1_000_000
+/// Update period of the voltage in hibernate.
+const PERIOD: u64 = 45 * SECOND
+/// Longest wait for the gauge to leave hibernate.
+const EXIT: u64 = 47 * SECOND
+
+const RESTORE: u8 = 0
+const READING: u8 = 1
+const LEAVING: u8 = 2
+const SETTLING: u8 = 3
+const WARNED: u8 = 4
+
+@repr(C) @derive(Copy)
+pub struct Gauge {
+    state: u8
+    tries: u8
+    /// The second reading was low too.
+    low: bool
+    at: u64
+    until: u64
+}
+
+pub fn init() needs { hw.Hw } {
+    if config.MOCK { return }
+    hw.pin_write(SDA, 1)
+    hw.pin_write(SCL, 1)
+    hw.pin_output(SDA, 128, true)
+    hw.pin_output(SCL, 128, true)
+    hw.pin_input(ALERT, hw.PULL_UP)
+}
+
+// --- Bus, below 100 kHz ---
+
+fn line(pin: u32, level: u32) needs { hw.Hw } {
+    hw.pin_write(pin, level)
+    hw.Hw.delay_us(5)
+}
+
+fn begin() needs { hw.Hw } {
+    line(SDA, 1)
+    line(SCL, 1)
+    line(SDA, 0)
+    line(SCL, 0)
+}
+
+fn end() needs { hw.Hw } {
+    line(SDA, 0)
+    line(SCL, 1)
+    line(SDA, 1)
+}
+
+/// Sends 8 bits and an acknowledge bit, which is 1 to receive the 8 bits or the acknowledge. Returns the
+/// 9 bits on the bus.
+fn byte(v: u32) -> u32 needs { hw.Hw } {
+    let r: u32 = 0
+    for i in 0u32..9 {
+        line(SDA, v >> 8 - i & 1)
+        line(SCL, 1)
+        r = r << 1 | hw.pin_read(SDA)
+        line(SCL, 0)
+    }
+    r
+}
+
+/// Whether the gauge acknowledges a byte.
+fn send(v: u32) -> bool needs { hw.Hw } { byte(v << 1 | 1) & 1 == 0 }
+
+fn write(register: u32, v: u32) -> bool needs { hw.Hw } {
+    begin()
+    let ok = send(WRITE) && send(register) && send(v >> 8) && send(v & 0xFF)
+    end()
+    ok
+}
+
+/// Reads a register, or returns 0xFFFF_FFFF.
+fn read(register: u32) -> u32 needs { hw.Hw } {
+    begin()
+    let v: u32 = 0xFFFF_FFFF
+    if send(WRITE) && send(register) {
+        begin()
+        if send(READ) { v = (byte(0x1FE) >> 1) << 8 | byte(0x1FF) >> 1 }
+    }
+    end()
+    v
+}
+
+// --- Readings ---
+
+/// Millivolts of a VCELL reading, of 78.125 µV.
+pub fn millivolts(v: u32) -> u32 { v * 5 / 64 }
+
+/// Rounded charge in % of an SOC reading. The model can report slightly above 100 % when full.
+pub fn percent(v: u32) -> u8 { ((if v > 25600 { 25600 } else { v }) + 128 >> 8).to_u8() }
+
+/// Updates the state of the battery. Returns true when it is too low and does not charge.
+fn update(mut d: dev.Dev) -> bool needs { hw.Hw } {
+    let v = read(VCELL)
+    let soc = read(SOC)
+    let rate = read(CHARGE_RATE)
+    if v > 0xFFFF || soc > 0xFFFF || rate > 0xFFFF { return false }
+    d.battery_mv = millivolts(v)
+    d.soc = percent(soc)
+    // Above 0.1 %/h; a step is 0.208 %/h.
+    d.charging = rate != 0 && rate < 0x8000
+    d.battery_known = true
+    d.battery_mv <= dev.LOW_BATTERY_SLEEP_MV && !d.charging
+}
+
+fn next(mut g: Gauge, state: u8, at: u64) {
+    g.state = state
+    g.at = at
+    g.tries = 0
+}
+
+/// Runs the gauge when it is due.
+pub fn run(mut g: Gauge, mut d: dev.Dev, now: u64) needs { hw.Hw } {
+    if now < g.at { return }
+    if config.MOCK {
+        mock.battery(mut d)
+        g.at = now + PERIOD
+    } else if g.state == RESTORE {
+        // At boot, as a power cut can leave hibernate disabled, and after a second reading.
+        g.tries += 1
+        if !write(HIBERNATE, HIBERNATE_DEFAULT) && g.tries < 5 {
+            g.at = now + SECOND / 10
+            return
+        }
+        next(mut g, READING, if d.gauge_check { now + PERIOD } else { now })
+        d.gauge_check = false
+        d.settle()
+        if g.low {
+            g.low = false
+            if d.connected {
+                // Time for the warning to reach the client.
+                d.low_power_warning()
+                next(mut g, WARNED, now + SECOND / 2)
+            } else {
+                d.request_sleep(dev.LOW_BATTERY)
+            }
+        }
+    } else if g.state == READING {
+        g.at = now + PERIOD
+        if update(mut d) && d.sleep == dev.AWAKE {
+            d.gauge_check = true
+            next(mut g, if write(HIBERNATE, 0) { LEAVING } else { RESTORE }, now)
+            g.until = now + EXIT
+        }
+    } else if g.state == LEAVING {
+        let mode = read(MODE)
+        if mode > 0xFFFF {
+            next(mut g, RESTORE, now)
+        } else if mode & 1 << 12 == 0 {
+            // The voltage averages four conversions of 250 ms.
+            next(mut g, SETTLING, now + SECOND)
+        } else if now >= g.until {
+            next(mut g, RESTORE, now)
+        } else {
+            g.at = now + SECOND / 4
+        }
+    } else if g.state == SETTLING {
+        g.low = update(mut d)
+        next(mut g, RESTORE, now)
+    } else {
+        d.request_sleep(dev.LOW_BATTERY)
+        next(mut g, READING, now + PERIOD)
+    }
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "crimpdeq",
+    src: "src",
+    entry: "crimpdeq.main",
+    ffi: Ffi {
+        symbols: [
+            "hw_*", "cb_*", "ets_*", "software_reset", "rom_i2c_*",
+            "btdm_*", "ble_*", "API_vhci_*", "coex_*", "phy_*", "register_chipv7_phy",
+        ],
+    },
+}

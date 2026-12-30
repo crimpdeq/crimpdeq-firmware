@@ -1,0 +1,196 @@
+/// Light sleep between radio events, and the final deep sleep.
+///
+/// In light sleep the CPU is off, and its registers are in the retention memory. The RAM, the
+/// peripherals and the BLE controller keep their state, and the crystal runs, as it clocks the BLE
+/// controller. The chip wakes up for the controller or at a deadline.
+namespace sleep
+
+/// Wake-up sources: the RTC timer and the BLE controller.
+const TIMER: u32 = 1 << 3
+const CONTROLLER: u32 = 1 << 10
+
+/// Time to wake up before the deadline: crystal start (250 µs), 9 cycles of the slow clock, the PLL, and the
+/// code.
+const WAKE_TIME: u64 = 600
+const SHORTEST: u64 = 1000
+
+/// Register, bits to clear, bits to set. Only a sleep uses these settings, so boot applies them.
+const LIGHT: [[u32; 3]; 8] = [
+    // DIG_PWC: only the CPU powers down. The RAM stays on.
+    [hw.RTC + 0x88, 1 << 27 | 1 << 28 | 1 << 30 | 1 << 31, 1 << 29 | 1 << 4],
+    // BIAS_CONF: full bias, as the crystal runs, with the low drive of the digital supply (254).
+    [hw.RTC + 0x7C, 0xF << 22 | 0xF << 18 | 1 << 17 | 1 << 16 | 1 << 15 | 1 << 14 | 0xFF, 1 << 8 | 254],
+    // RTC_CNTL: regulator on.
+    [hw.RTC + 0x80, 0, 1 << 31],
+    // CLK_CONF: crystal clock not gated, 17.5 MHz oscillator off in sleep.
+    [hw.RTC + 0x70, 1 << 26 | 1 << 16, 1 << 28],
+    // SDIO_CONF: the flash keeps its supply.
+    [hw.RTC + 0x78, 1 << 22 | 1 << 21, 0],
+    // SLP_REJECT_CONF: a source that is already active rejects the sleep.
+    [hw.RTC + 0x68, 0x3FFFF << 12, 1 << 31 | 1 << 30 | (TIMER | CONTROLLER) << 12],
+    // OPTIONS0: crystal on.
+    [hw.RTC + 0x00, 0, 1 << 13],
+    // WAKEUP_STATE.
+    [hw.RTC + 0x3C, 0x1FFFF << 15, (TIMER | CONTROLLER) << 15],
+]
+
+/// Prepares light sleep.
+pub fn init() needs { hw.Hw } {
+    for e in LIGHT { hw.edit(e[0], e[1], e[2]) }
+    // TIMER1: wake-up waits for the PLL, the crystal (250 µs) and the 17.5 MHz oscillator, in slow cycles.
+    let crystal = to_cycles(250).to_u32()
+    hw.edit(hw.RTC + 0x1C, 0xFFFF_FFC0, 1 << 24 | crystal << 14 | 4 << 6)
+    // The descriptor of the retention memory, then the configuration that its contents start with. Sizes
+    // are in units of 16 bytes.
+    let r = hw.Hw.retention()
+    hw.Hw.w32(r, 108 | 108 << 12 | 1 << 30 | 1 << 31)
+    hw.Hw.w32(r + 4, r + 16)
+    hw.Hw.w32(r + 8, 0)
+    for i in 4u32..7 { hw.Hw.w32(r + 4 * i, 0) }
+    hw.Hw.w32(r + 28, 0xFFFF_FFFF)
+    hw.edit(hw.APB_CTRL + 0xA0, 0x7FF_FFFF, r & 0x7FF_FFFF)
+}
+
+/// Slow clock cycles in `us`.
+fn to_cycles(us: u64) -> u64 needs { hw.Hw } { (us << 19) / kernel.get(kernel.SLOW_PERIOD).to_u64() }
+
+/// Sleeps until `at` µs or an earlier event. The caller has turned interrupts off. Returns false when a
+/// sleep is not possible now.
+pub fn light(at: u64) -> bool needs { hw.Hw } {
+    let now = kernel.now()
+    let end = kernel.get64(kernel.CONTROLLER_WAKE)
+    // The radio is on, the controller is awake or waits for a time, or it reads a packet.
+    if end <= now || kernel.get(kernel.WAIT_END) != 0 || kernel.get(kernel.PHY) & 1 != 0 || kernel.get(kernel.SENDING) != 0 { return false }
+    if at < end { end = at }
+    if end < now + SHORTEST + WAKE_TIME { return false }
+    hw.Hw.light_sleep(to_cycles(end - now - WAKE_TIME)) != 0
+}
+
+/// Slow clock cycles since power on. The counter is latched after a few cycles.
+fn rtc_time() -> u64 needs { hw.Hw } {
+    for _i in 0u32..10 {
+        hw.Hw.w32(hw.RTC + 0x0C, 1 << 31)
+        hw.Hw.delay_us(1)
+    }
+    hw.Hw.r32(hw.RTC + 0x10).to_u64() | (hw.Hw.r32(hw.RTC + 0x14) & 0xFFFF).to_u64() << 32
+}
+
+/// Settings of the PLL for 480 MHz from the 40 MHz crystal: register, last bit, first bit, value.
+const PLL_SETTINGS: [[u32; 4]; 9] = [
+    [4, 7, 0, 0x6B], [2, 7, 0, 0x50], [3, 7, 0, 8], [5, 2, 0, 0], [5, 6, 4, 0],
+    [6, 7, 0, 0x93], [9, 1, 0, 2], [6, 5, 4, 2], [6, 7, 6, 1],
+]
+
+const OPTIONS0: u32 = hw.RTC
+/// Power down of the PLL and of its control buses.
+const PLL_OFF: u32 = 1 << 10 | 1 << 8 | 1 << 6
+/// Analog bus controller: power, and the calibration of the PLL.
+const ANA_CONFIG: u32 = 0x6000_E044
+const ANA_CONF0: u32 = 0x6000_E040
+
+/// Changes the CPU to the crystal, and stops the PLL.
+fn to_crystal() needs { hw.Hw } {
+    hw.edit(hw.SYSTEM + 0x58, 0xFFF, 0)
+    chip.clock_changed(40_000_000, 40)
+    hw.set(ANA_CONFIG, 1 << 17)
+    hw.set(OPTIONS0, PLL_OFF)
+}
+
+/// Starts the PLL, which forgets its settings without power, and changes the CPU back to it.
+fn to_pll() needs { hw.Hw } {
+    hw.clear(ANA_CONFIG, 1 << 17)
+    hw.clear(OPTIONS0, PLL_OFF)
+    hw.edit(ANA_CONF0, 1 << 2, 1 << 3)
+    for e in PLL_SETTINGS { hw.Hw.i2c_write(chip.PLL, 0, e[0], e[1], e[2], e[3]) }
+    // The end of the calibration, or 50 µs.
+    for _i in 0u32..50 {
+        if hw.Hw.r32(ANA_CONF0) & 1 << 24 != 0 { break }
+        hw.Hw.delay_us(1)
+    }
+    hw.edit(hw.SYSTEM + 0x58, 0xFFF, 1 << 10)
+    chip.clock_changed(80_000_000, chip.CPU_MHZ)
+}
+
+fn set_wakeup(cycles: u64) -> u64 needs { hw.Hw } {
+    let start = rtc_time()
+    let end = start + cycles
+    hw.Hw.w32(hw.RTC + 0x4C, 1 << 10)
+    hw.Hw.w32(hw.RTC + 0x04, end.to_u32())
+    hw.Hw.w32(hw.RTC + 0x08, (end >> 32).to_u32() & 0xFFFF | 1 << 16)
+    start
+}
+
+/// The sleep itself. This is in the internal RAM, so the flash is idle while the clocks stop. The flash
+/// works with the crystal clock too, and the settings of the PLL come from it.
+@c_fn("cb_iram_light_sleep", signal_safe: true)
+pub fn light_sleep(cycles: u64) -> u32 needs { hw.Hw } {
+    let ticks = kernel.ticks()
+    let start = set_wakeup(cycles)
+    // The converter of the PHY calibration would stay on.
+    let converter = hw.Hw.r32(hw.RTC + 0x11C)
+    hw.Hw.w32(hw.RTC + 0x11C, converter & ~(3 << 30) | 2 << 30)
+    hw.set(hw.RTC + 0x108, 1 << 26)
+    to_crystal()
+
+    hw.set(hw.RTC + 0x18, 1 << 31)
+    let result: u32 = 0
+    while result == 0 { result = hw.Hw.r32(hw.RTC + 0x44) & 3 }
+    hw.Hw.w32(hw.RTC + 0x4C, 3)
+
+    to_pll()
+    hw.clear(hw.RTC + 0x108, 1 << 26)
+    hw.Hw.w32(hw.RTC + 0x11C, converter)
+
+    // The system timer stood still.
+    let slept = (rtc_time() - start) * kernel.get(kernel.SLOW_PERIOD).to_u64() >> 15
+    let t = ticks + slept
+    hw.Hw.w32(hw.SYSTIMER + 0x0C, (t >> 32).to_u32())
+    hw.Hw.w32(hw.SYSTIMER + 0x10, t.to_u32())
+    hw.Hw.w32(hw.SYSTIMER + 0x5C, 1)
+    result & 1
+}
+
+/// In cycles of the slow clock.
+const TEN_YEARS: u64 = 42_888_960_000_000
+
+/// Register, bits to clear, bits to set for deep sleep, where only the RTC timer runs.
+const DEEP: [[u32; 3]; 12] = [
+    // The converter of the PHY calibration is not forced on.
+    [hw.RTC + 0x11C, 3 << 30, 0],
+    [hw.RTC + 0x88, 0, 1 << 27 | 1 << 28 | 1 << 29 | 1 << 30 | 1 << 31 | 1 << 4],
+    [hw.RTC + 0x7C, 0xF << 22 | 1 << 17 | 1 << 15, 0xF << 18 | 1 << 16 | 1 << 14],
+    // ANA_CONF, OPTIONS0: the analog blocks power down.
+    [hw.RTC + 0x34, 1 << 31 | 1 << 30 | 1 << 28 | 1 << 27, 0],
+    [hw.RTC + 0x00, 1 << 13 | 1 << 7, 0],
+    [hw.RTC + 0x80, 1 << 31, 0],
+    [hw.RTC + 0x70, 1 << 28 | 1 << 26 | 1 << 16, 0],
+    [hw.RTC + 0x78, 1 << 22, 1 << 21],
+    [hw.RTC + 0x68, 0x3FFFF << 12, 1 << 31 | 1 << 30],
+    [hw.RTC + 0x1C, 0xFFFF_FFC0, 20 << 24 | 100 << 14 | 20 << 6],
+    [hw.RTC + 0x3C, 0x1FFFF << 15, TIMER << 15],
+    [hw.RTC + 0x4C, 0, 3],
+]
+
+/// Turns the chip off until the next power cycle. The timer, which has to be able to end the sleep, is set
+/// to 10 years.
+pub fn deep() needs { hw.Hw } {
+    let _irq = hw.Hw.irq_off()
+    if kernel.get(kernel.PHY) & 1 != 0 {
+        hw.Hw.phy_close()
+        hw.Hw.phy_tsens_off()
+    }
+    // Hold the LED data line low, so the LED does not latch noise, and the chip select of the ADS1220 high,
+    // so that noise does not clock in a command.
+    hw.pin_output(2, 128, false)
+    hw.pin_output(3, 128, false)
+    hw.pin_write(2, 0)
+    hw.pin_write(3, 1)
+    hw.Hw.w32(hw.RTC + 0xD0, 1 << 2 | 1 << 3)
+
+    let _start = set_wakeup(TEN_YEARS)
+    for e in DEEP { hw.edit(e[0], e[1], e[2]) }
+    hw.Hw.i2c_write(chip.DIG_REG, 0, 7, 4, 0, 0)
+    hw.Hw.i2c_write(chip.ULP, 0, 0, 2, 2, 0)
+    to_crystal()
+    while true { hw.set(hw.RTC + 0x18, 1 << 31) }
+}
