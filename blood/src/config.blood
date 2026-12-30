@@ -1,0 +1,15 @@
+/// Identity and build options. `scripts/build.sh` replaces these values in its staged copy of the
+/// sources when the environment variable of the same name is set.
+namespace config
+
+/// BLE name, at most 22 bytes. Its last 6 bytes are the random static address.
+pub const DEVICE_NAME: str = "Progressor_7125"
+
+/// Progressor ID: 12 hex digits.
+pub const DEVICE_ID: str = "AAAAAAAAAAAA"
+
+/// Version reported over BLE, at most 18 bytes.
+pub const DEVICE_VERSION_NUMBER: str = "2.0.4"
+
+/// Simulates the load cell and the battery, and never enters the idle deep sleep.
+pub const MOCK: bool = false

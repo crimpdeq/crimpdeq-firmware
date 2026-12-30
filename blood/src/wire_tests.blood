@@ -1,0 +1,48 @@
+/// BLE payloads of the calibration details.
+namespace wire_tests
+
+fn at(p: wire.Payload, i: u32) -> f32 {
+    std.f32.from_bits(p.b[i].to_u32() | p.b[i + 1].to_u32() << 8 | p.b[i + 2].to_u32() << 16 | p.b[i + 3].to_u32() << 24)
+}
+
+fn is(p: wire.Payload, want: [u8]) -> bool {
+    if p.len != want.len() { return false }
+    for i in 0..p.len { if p.b[i] != want[i] { return false } }
+    true
+}
+
+test "describes a fitted calibration" {
+    let r = cal_tests.record(cal_tests.session(0.0, 1.0), 16)
+    let o = r.select_model(cal.PIECEWISE)
+    let c = r.curve
+    let cx = wire.Context { tare: 5000, shift: 120.0, op: 0x7A, outcome: o }
+    assert wire.count(r) == 22
+    assert is(wire.detail(r, cx, 0), [0, 1, 7, 2, 16, 1, 0, 0x7A, 0, 0])
+    let k = wire.detail(r, cx, 1)
+    assert k.len == 18 && k.b[0] == 1 && k.b[1] == 2
+    assert at(k, 2) == c.c[0] && at(k, 6) == c.c[1] && at(k, 10) == c.c[2] && at(k, 14) == c.c[3]
+    let x = wire.detail(r, cx, 2)
+    assert x.len == 17 && at(x, 1) == c.reference && at(x, 5) == c.scale && at(x, 9) == c.x_min && at(x, 13) == c.x_max
+    let f = wire.detail(r, cx, 3)
+    assert at(f, 1) > 0.05 && at(f, 1) < 0.1 && at(f, 5) > at(f, 1) && at(f, 5) < 0.2
+    assert at(f, 9) == c.kg_at(c.x_min) && at(f, 13) == c.kg_at(c.x_max)
+    let t = wire.detail(r, cx, 4)
+    assert t.len == 9 && at(t, 1) == c.kg(4880.0) && at(t, 5) == 120.0
+    let p = wire.detail(r, cx, 19)
+    assert p.len == 14 && p.b[0] == 5 && p.b[1] == 14
+    assert at(p, 2) == r.points[14].raw && at(p, 6) == r.points[14].kg && at(p, 10) == c.kg(r.points[14].raw)
+    assert is(wire.detail(r, cx, 21), [6, 16])
+}
+
+test "marks unknown values of a factor calibration" {
+    let r = cal.Record.new()
+    let _o = r.add_point(cal.Point { raw: 1000.0, kg: 0.0 })
+    let cx = wire.Context { tare: 0, shift: 0.0, op: 0, outcome: cal.Outcome { status: 0, error: 0 } }
+    assert is(wire.detail(r, cx, 0), [0, 1, 7, 0, 1, 0, 1, 0, 0, 0])
+    assert at(wire.detail(r, cx, 1), 2) == cal.DEFAULT_FACTOR
+    for i in 0u32..4 {
+        assert at(wire.detail(r, cx, 2), 1 + 4 * i).is_nan()
+        assert at(wire.detail(r, cx, 3), 1 + 4 * i).is_nan()
+    }
+    assert at(wire.detail(r, cx, 4), 1).is_nan() && at(wire.detail(r, cx, 5), 10).is_nan()
+}

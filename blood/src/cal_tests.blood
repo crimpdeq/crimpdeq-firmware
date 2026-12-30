@@ -1,0 +1,402 @@
+/// Fitting, evaluation and edit rules, ported from the tests of the Rust firmware.
+namespace cal_tests
+
+@derive(Copy)
+pub struct Set { p: [cal.Point; 20], n: u32 }
+
+/// A real calibration session: a reading of the default factor and the reference load, both in kg.
+const SESSION: [[f32; 2]; 16] = [[0.0, 0.0], [5.265, 5.025], [10.408, 10.0], [15.692, 15.0], [26.043, 25.0], [4.207, 4.0],
+    [8.243, 7.9], [69.462, 69.7], [76.548, 77.55], [21.356, 20.45], [29.512, 28.35], [37.764, 36.25], [45.93, 44.25],
+    [51.487, 50.15], [87.935, 90.4], [69.509, 69.8]]
+const READINGS: [f32; 12] = [0.0, 5.0, 10.0, 17.0, 25.0, 33.0, 41.0, 50.0, 58.0, 66.0, 75.0, 85.0]
+const HELD_OUT: [f32; 8] = [2.5, 13.0, 21.0, 37.0, 45.5, 54.0, 70.0, 80.0]
+
+pub fn raw(unloaded: f32, polarity: f32, u: f32) -> f32 { unloaded + polarity * u * 1000.0 / 0.109 }
+
+pub fn Set.new() -> Set { Set { p: [cal.Point { raw: 0.0, kg: 0.0 }; 20], n: 0 } }
+
+pub fn Set.push(mut s: Set, r: f32, kg: f32) {
+    s.p[s.n] = cal.Point { raw: r, kg }
+    s.n += 1
+}
+
+/// Points of a load cell with the default sensitivity, from `(reading, load)` pairs.
+fn pairs(xs: [[f32; 2]]) -> Set {
+    let s = Set.new()
+    for x in xs { s.push(raw(0.0, 1.0, x[0]), x[1]) }
+    s
+}
+
+fn loads(xs: [f32]) -> Set {
+    let s = Set.new()
+    for x in xs { s.push(raw(0.0, 1.0, x), x) }
+    s
+}
+
+pub fn session(unloaded: f32, polarity: f32) -> Set {
+    let s = Set.new()
+    for x in SESSION { s.push(raw(unloaded, polarity, x[0]), x[1]) }
+    s
+}
+
+fn without_zero(s: Set) -> Set {
+    let out = Set.new()
+    for i in 0..s.n { if s.p[i].kg > 0.0 { out.push(s.p[i].raw, s.p[i].kg) } }
+    out
+}
+
+/// The load that gives a reading `u`, for a response of the kind of each model.
+fn truth(model: u8, u: f64) -> f32 {
+    if model == cal.QUADRATIC { return (u + 0.0015 * u * u).to_f32() }
+    if model == cal.PIECEWISE && u >= 48.0 { return (48.0 + 1.1 * (u - 48.0)).to_f32() }
+    u.to_f32()
+}
+
+@overflow(wrap)
+fn noise(mut seed: u64) -> f32 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    (seed >> 40).to_f32() / 16777216.0 * 2.0 - 1.0
+}
+
+fn synthetic(model: u8, unloaded: f32, polarity: f32, raw_noise: f32, load_noise: f32, seed: u64) -> Set {
+    let s = Set.new()
+    let state = seed
+    for u in READINGS {
+        let r = raw(unloaded, polarity, u) + raw_noise * noise(mut state)
+        s.push(r, if u == 0.0 { 0.0 } else { truth(model, u.to_f64()) + load_noise * noise(mut state) })
+    }
+    s
+}
+
+fn try_fit(model: u8, s: Set) -> u8 {
+    let c = cal.Curve.from_factor(1.0)
+    cal.fit(model, s.p, s.n, mut c)
+}
+
+pub fn fitted(model: u8, s: Set) -> cal.Curve {
+    let c = cal.Curve.from_factor(1.0)
+    assert cal.fit(model, s.p, s.n, mut c) == cal.OK
+    c
+}
+
+fn rms(c: cal.Curve, s: Set) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..s.n {
+        let e = c.kg(s.p[i].raw) - s.p[i].kg
+        sum += e * e
+    }
+    (sum / s.n.to_f32()).sqrt()
+}
+
+fn worst(c: cal.Curve, s: Set) -> f32 {
+    let m: f32 = 0.0
+    for i in 0..s.n { m = std.f32.max(m, (c.kg(s.p[i].raw) - s.p[i].kg).abs()) }
+    m
+}
+
+/// The fit of firmware 3.0, to check that the linear model still matches it to the bit.
+fn legacy_factor(s: Set) -> f32 {
+    let zeros: f64 = 0.0
+    let raw_sum: f64 = 0.0
+    let g_sum: f64 = 0.0
+    for i in 0..s.n { if s.p[i].kg == 0.0 { zeros += 1.0 } }
+    for i in 0..s.n {
+        if zeros == 0.0 || s.p[i].kg == 0.0 {
+            raw_sum += s.p[i].raw.to_f64()
+            g_sum += s.p[i].kg.to_f64() * 1000.0
+        }
+    }
+    let n = if zeros > 0.0 { zeros } else { s.n.to_f64() }
+    let xy: f64 = 0.0
+    let xx: f64 = 0.0
+    for i in 0..s.n {
+        let dx = s.p[i].raw.to_f64() - raw_sum / n
+        xy += dx * (s.p[i].kg.to_f64() * 1000.0 - g_sum / n)
+        xx += dx * dx
+    }
+    (xy / xx).to_f32()
+}
+
+fn check_legacy(s: Set) { assert fitted(cal.LINEAR, s).c[0].to_bits() == legacy_factor(s).to_bits() }
+
+fn points(xs: [[f32; 2]]) -> Set {
+    let s = Set.new()
+    for x in xs { s.push(x[0], x[1]) }
+    s
+}
+
+test "linear matches the earlier firmware" {
+    check_legacy(points([[1000.0, 0.0], [92743.0, 10.0]]))
+    check_legacy(points([[900.0, 0.0], [1100.0, 0.0], [92743.0, 10.0], [184000.0, 20.3]]))
+    check_legacy(points([[92743.0, 10.0], [184000.0, 20.3], [277000.0, 30.1]]))
+    check_legacy(points([[-1000.0, 0.0], [-93000.0, 10.0], [-460000.0, 50.0]]))
+    check_legacy(session(12345.0, 1.0))
+    check_legacy(session(-4000.0, -1.0))
+    check_legacy(synthetic(cal.QUADRATIC, 2000.0, 1.0, 30.0, 0.05, 7))
+}
+
+test "linear rejects what the earlier firmware rejected" {
+    assert try_fit(cal.LINEAR, points([[1000.0, 0.0]])) == cal.NOT_ENOUGH_POINTS
+    assert try_fit(cal.LINEAR, points([[1000.0, 5.0], [2000.0, 5.0]])) == cal.NOT_ENOUGH_LOAD_LEVELS
+    assert try_fit(cal.LINEAR, points([[1000.0, 0.0], [1000.0, 5.0]])) == cal.DEGENERATE
+    assert try_fit(cal.LINEAR, points([[0.0, 0.0], [2294.0, 5.0]])) == cal.IMPLAUSIBLE_SENSITIVITY
+}
+
+test "linear readings ignore the zero shift" {
+    let c = fitted(cal.LINEAR, session(5000.0, 1.0))
+    let f = cal.Curve.from_factor(c.legacy_factor())
+    let raws: [i32; 4] = [812345, -3, 5000, 8000000]
+    let tares: [i32; 4] = [5012, 100, 5000, -8000000]
+    for i in 0u32..4 {
+        let want = (raws[i] - tares[i]).to_f32() * c.c[0] / 1000.0
+        assert c.net_kg(raws[i], tares[i], 250.0, 9.0) == want
+        assert f.net_kg(raws[i], tares[i], 0.0, 0.0) == want
+    }
+}
+
+fn check_held_out(model: u8, kind: u8) {
+    let unloaded: [f32; 3] = [0.0, 25000.0, -40000.0]
+    let polarity: [f32; 3] = [1.0, 1.0, -1.0]
+    for i in 0u32..3 {
+        let c = fitted(model, synthetic(kind, unloaded[i], polarity[i], 0.0, 0.0, 0))
+        for u in HELD_OUT { assert (c.kg(raw(unloaded[i], polarity[i], u)) - truth(kind, u.to_f64())).abs() < 0.01 }
+    }
+}
+
+test "fits synthetic responses at held-out loads" {
+    check_held_out(cal.LINEAR, cal.LINEAR)
+    check_held_out(cal.QUADRATIC, cal.LINEAR)
+    check_held_out(cal.QUADRATIC, cal.QUADRATIC)
+    check_held_out(cal.PIECEWISE, cal.PIECEWISE)
+}
+
+test "noisy points fit within the noise" {
+    for m in 0u32..3 {
+        let model = m.to_u8()
+        for seed in 1u32..11 {
+            let c = fitted(model, synthetic(model, 3000.0, -1.0, 20.0, 0.03, seed.to_u64()))
+            for u in HELD_OUT { assert (c.kg(raw(3000.0, -1.0, u)) - truth(model, u.to_f64())).abs() < 0.08 }
+        }
+    }
+}
+
+test "the linear model misses a nonlinear response" {
+    let s = synthetic(cal.PIECEWISE, 0.0, 1.0, 0.0, 0.0, 0)
+    assert rms(fitted(cal.LINEAR, s), s) > 0.5
+    let c = fitted(cal.PIECEWISE, s)
+    assert rms(c, s) < 0.005
+    assert (c.kg_at(c.c[3]) - 48.0).abs() < 0.1
+}
+
+test "session regression" {
+    let unloaded: [f32; 3] = [0.0, 61000.0, -15000.0]
+    let polarity: [f32; 3] = [1.0, 1.0, -1.0]
+    for i in 0u32..3 {
+        let s = session(unloaded[i], polarity[i])
+        assert rms(fitted(cal.LINEAR, s), s) > 0.9
+        let q = fitted(cal.QUADRATIC, s)
+        assert rms(q, s) > 0.2 && rms(q, s) < 0.3 && worst(q, s) < 0.6
+        let c = fitted(cal.PIECEWISE, s)
+        assert rms(c, s) < 0.1 && worst(c, s) < 0.2
+        let at = c.kg_at(c.c[3])
+        assert at > 44.0 && at < 51.0
+        assert q.kg(unloaded[i]).abs() < 0.0001 && c.kg(unloaded[i]).abs() < 0.0001
+    }
+}
+
+test "session regression without the zero point" {
+    let s = without_zero(session(0.0, 1.0))
+    assert rms(fitted(cal.QUADRATIC, s), s) < 0.3
+    let c = fitted(cal.PIECEWISE, s)
+    assert rms(c, s) < 0.1
+    assert c.kg(0.0).abs() < 0.3
+}
+
+fn curve(model: u8, c: [f32; 4], reference: f32, scale: f32) -> cal.Curve {
+    cal.Curve { c, reference, scale, x_min: 0.0, x_max: 1.0, fitted: 1, model }
+}
+
+test "a quadratic goes on with its boundary slope" {
+    let c = curve(cal.QUADRATIC, [-10.0, 100.0, 0.0, 0.0], 0.0, 1000000.0)
+    assert c.validate() == cal.OK
+    assert c.kg_at(0.0) == 0.0 && c.kg_at(1.0) == 90.0
+    assert (c.kg_at(3.0) - 250.0).abs() < 0.001
+    assert (c.kg_at(-0.5) + 50.0).abs() < 0.001
+    assert c.kg_at(10.0) > c.kg_at(5.0)
+}
+
+test "evaluates the curves the app previews" {
+    let a = curve(cal.LINEAR, [0.1, 0.5, 0.0, 0.0], 1000.0, 50000.0)
+    assert (a.kg(21000.0) - 2.5).abs() < 0.00001
+    assert (a.kg(-9000.0) + 0.5).abs() < 0.00001
+    let c = curve(cal.PIECEWISE, [0.2, 90.0, 100.0, 0.5], -2000.0, -1000000.0)
+    assert c.validate() == cal.OK
+    assert (c.kg(-252000.0) - 22.7).abs() < 0.0001
+    assert (c.kg(-752000.0) - 70.2).abs() < 0.0001
+    assert (c.kg(-2002000.0) - 195.2).abs() < 0.0001
+    assert (c.kg(98000.0) + 8.8).abs() < 0.0001
+}
+
+test "readings increase over the whole ADC range" {
+    for m in 0u32..3 {
+        for flip in 0u32..2 {
+            let polarity: f32 = if flip == 0 { 1.0 } else { -1.0 }
+            let c = fitted(m.to_u8(), synthetic(m.to_u8(), 1000.0, polarity, 0.0, 0.0, 0))
+            let last = std.f32.NEG_INFINITY
+            for step in 0u32..401 {
+                let r = std.f32.clamp(raw(1000.0, polarity, step.to_f32() * 2.0 - 20.0), -8388608.0, 8388607.0)
+                let kg = c.net_kg(r.to_i32(), 1000, 0.0, c.kg(1000.0))
+                assert kg >= last
+                last = kg
+            }
+        }
+    }
+}
+
+test "a nonlinear tare subtracts the load at the tare" {
+    let c = fitted(cal.PIECEWISE, synthetic(cal.PIECEWISE, 10000.0, -1.0, 0.0, 0.0, 0))
+    let tare = raw(10000.0, -1.0, 30.0).to_i32()
+    let us: [f32; 4] = [35.0, 45.0, 55.0, 70.0]
+    for u in us {
+        let kg = c.net_kg(raw(10000.0, -1.0, u).to_i32(), tare, 0.0, c.kg(tare.to_f32()))
+        assert (kg - (truth(cal.PIECEWISE, u.to_f64()) - 30.0)).abs() < 0.01
+    }
+}
+
+test "a zero update follows the drift of the baseline" {
+    let c = fitted(cal.PIECEWISE, synthetic(cal.PIECEWISE, 10000.0, 1.0, 0.0, 0.0, 0))
+    let drift: f32 = 200.0 / 0.109
+    let shift: f32 = 0.0
+    assert c.zero_shift(raw(10000.0, 1.0, 0.0) + drift, mut shift) == cal.OK
+    assert (shift - drift).abs() < 1.0
+    assert c.zero_shift(raw(10000.0, 1.0, 5.0), mut shift) == cal.ZERO_OUT_OF_RANGE
+    assert (shift - drift).abs() < 1.0
+    assert cal.Curve.from_factor(0.109).zero_shift(123456.0, mut shift) == cal.OK
+    assert shift == 0.0
+    let q = fitted(cal.QUADRATIC, without_zero(synthetic(cal.QUADRATIC, 10000.0, 1.0, 0.0, 0.0, 0)))
+    assert q.zero_shift(10000.0, mut shift) == cal.OK
+    assert (shift + 344.0).abs() < 10.0
+    assert q.kg(10000.0 - shift).abs() < 0.001
+}
+
+test "requires enough points and load levels" {
+    assert try_fit(cal.QUADRATIC, loads([0.0, 20.0, 40.0])) == cal.NOT_ENOUGH_POINTS
+    assert try_fit(cal.QUADRATIC, loads([0.0, 20.0, 40.0, 40.5])) == cal.NOT_ENOUGH_LOAD_LEVELS
+    assert try_fit(cal.QUADRATIC, loads([0.0, 5.0, 10.0, 90.0])) == cal.NO_MID_RANGE_LEVEL
+    assert try_fit(cal.PIECEWISE, loads([0.0, 10.0, 20.0, 30.0, 40.0])) == cal.NOT_ENOUGH_POINTS
+    assert try_fit(cal.PIECEWISE, loads([0.0, 0.0, 10.0, 10.0, 20.0, 20.0, 30.0])) == cal.NOT_ENOUGH_LOAD_LEVELS
+}
+
+test "piecewise rejects an unidentifiable breakpoint" {
+    assert try_fit(cal.PIECEWISE, synthetic(cal.LINEAR, 0.0, 1.0, 0.0, 0.0, 0)) == cal.NO_BREAKPOINT
+    assert try_fit(cal.PIECEWISE, synthetic(cal.LINEAR, 0.0, -1.0, 10.0, 0.01, 3)) == cal.NO_BREAKPOINT
+    let s = loads(READINGS)
+    s.p[11].kg = 86.0
+    assert try_fit(cal.PIECEWISE, s) == cal.INSUFFICIENT_SEGMENT_SUPPORT
+}
+
+test "rejects curves that decrease or bend implausibly" {
+    let back = pairs([[0.0, 0.0], [10.0, 10.0], [20.0, 18.0], [30.0, 22.0], [40.0, 22.0], [50.0, 18.0]])
+    assert try_fit(cal.QUADRATIC, back) == cal.NOT_MONOTONIC
+    let bent = pairs([[0.0, 0.0], [10.0, 10.0], [20.0, 20.0], [30.0, 30.0], [40.0, 50.0], [50.0, 70.0], [60.0, 90.0]])
+    assert try_fit(cal.PIECEWISE, bent) == cal.EXCESSIVE_NONLINEARITY
+    let stiff = pairs([[0.0, 0.0], [1.0, 20.0], [2.0, 40.0], [3.0, 60.0]])
+    assert try_fit(cal.QUADRATIC, stiff) == cal.IMPLAUSIBLE_SENSITIVITY
+}
+
+test "rejects non-finite and degenerate points" {
+    let s = session(0.0, 1.0)
+    s.p[3].raw = std.f32.NAN
+    for m in 0u32..3 { assert try_fit(m.to_u8(), s) == cal.NON_FINITE }
+    let same = Set.new()
+    for i in 0u32..8 { same.push(5000.0, i.to_f32() * 10.0) }
+    for m in 0u32..3 { assert try_fit(m.to_u8(), same) == cal.DEGENERATE }
+}
+
+// ---- Edit rules ----
+
+pub fn record(s: Set, n: u32) -> cal.Record {
+    let r = cal.Record.new()
+    for i in 0..n {
+        let _o = r.add_point(s.p[i])
+    }
+    r
+}
+
+fn is(o: cal.Outcome, status: u8, error: u8) -> bool { o.status == status && o.error == error }
+
+test "builds a linear calibration point by point" {
+    let r = cal.Record.new()
+    assert is(r.add_point(cal.Point { raw: 1000.0, kg: 0.0 }), cal.PENDING, cal.NOT_ENOUGH_POINTS)
+    assert r.count == 1 && r.curve.fitted == 0
+    assert is(r.add_point(cal.Point { raw: raw(1000.0, 1.0, 20.0), kg: 20.0 }), cal.APPLIED, cal.OK)
+    assert r.pending == cal.OK && (r.curve.legacy_factor() - 0.109).abs() < 0.000001
+}
+
+test "rejects a point that invalidates an applied calibration" {
+    let r = record(loads([0.0, 20.0]), 2)
+    let factor = r.curve.c[0]
+    assert is(r.add_point(cal.Point { raw: raw(0.0, 1.0, 20.0) + 1.0, kg: 400.0 }), cal.REJECTED, cal.IMPLAUSIBLE_SENSITIVITY)
+    assert r.count == 2 && r.curve.c[0] == factor && r.pending == cal.OK
+}
+
+test "keeps points that are already pending" {
+    let r = record(loads([0.0]), 1)
+    assert is(r.add_point(cal.Point { raw: 1.0, kg: 50.0 }), cal.PENDING, cal.IMPLAUSIBLE_SENSITIVITY)
+    assert r.count == 2 && r.curve.fitted == 0
+    assert is(r.remove_point(1), cal.PENDING, cal.NOT_ENOUGH_POINTS)
+    assert is(r.add_point(cal.Point { raw: raw(0.0, 1.0, 50.0), kg: 50.0 }), cal.APPLIED, cal.OK)
+}
+
+test "selects a model only when it fits" {
+    let s = session(0.0, 1.0)
+    let r = record(s, 3)
+    assert is(r.select_model(cal.QUADRATIC), cal.REJECTED, cal.NOT_ENOUGH_POINTS)
+    assert is(r.select_model(9), cal.REJECTED, cal.UNSUPPORTED_MODEL)
+    assert r.curve.model == cal.LINEAR && r.pending == cal.OK
+    for i in 3..16 { assert is(r.add_point(s.p[i]), cal.APPLIED, cal.OK) }
+    assert is(r.select_model(cal.PIECEWISE), cal.APPLIED, cal.OK)
+    assert r.curve.model == cal.PIECEWISE
+    assert is(r.select_model(cal.LINEAR), cal.APPLIED, cal.OK)
+    assert r.curve.model == cal.LINEAR
+}
+
+test "removing points refits or keeps the calibration in use" {
+    let r = record(session(0.0, 1.0), 16)
+    assert is(r.select_model(cal.PIECEWISE), cal.APPLIED, cal.OK)
+    let before = r.curve.c[2]
+    assert is(r.remove_point(15), cal.APPLIED, cal.OK)
+    assert r.curve.c[2] != before
+    while r.count > 6 {
+        let _o = r.remove_point(0)
+    }
+    let kept = r.curve.c[1]
+    assert is(r.remove_point(0), cal.PENDING, cal.NOT_ENOUGH_POINTS)
+    assert r.count == 5 && r.curve.c[1] == kept && r.curve.model == cal.PIECEWISE
+    assert is(r.select_model(cal.LINEAR), cal.APPLIED, cal.OK)
+    assert r.pending == cal.OK
+    assert is(r.remove_point(9), cal.REJECTED, cal.INVALID_INDEX)
+}
+
+test "a pending edit applies once the points fit" {
+    let s = session(0.0, 1.0)
+    let r = record(s, 6)
+    assert is(r.select_model(cal.QUADRATIC), cal.APPLIED, cal.OK)
+    while r.count > 1 { assert r.remove_point(1).status != cal.REJECTED }
+    assert r.pending == cal.NOT_ENOUGH_POINTS && r.curve.model == cal.QUADRATIC
+    assert is(r.add_point(s.p[1]), cal.PENDING, cal.NOT_ENOUGH_POINTS)
+    assert is(r.add_point(s.p[5]), cal.PENDING, cal.NOT_ENOUGH_POINTS)
+    assert is(r.add_point(s.p[4]), cal.PENDING, cal.NO_MID_RANGE_LEVEL)
+    assert is(r.add_point(s.p[2]), cal.APPLIED, cal.OK)
+}
+
+test "stops at the point limit" {
+    let r = cal.Record.new()
+    for i in 0u32..20 {
+        let _o = r.add_point(cal.Point { raw: raw(0.0, 1.0, i.to_f32() * 4.0), kg: i.to_f32() * 4.0 })
+    }
+    let bad = cal.Point { raw: std.f32.NAN, kg: 1.0 }
+    assert is(r.add_point(bad), cal.REJECTED, cal.POINT_LIMIT_REACHED)
+    let _o = r.remove_point(0)
+    assert is(r.add_point(bad), cal.REJECTED, cal.NON_FINITE)
+}

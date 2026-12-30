@@ -1,0 +1,270 @@
+/// Crimpdeq: firmware of a force-measuring device that speaks the Tindeq Progressor protocol over BLE.
+///
+/// One loop runs every part of the application on what has changed, then waits for an interrupt or for
+/// the earliest deadline. See `kernel` for the other thread, the BLE controller.
+namespace crimpdeq
+
+// Colors of the LED: green, red, blue, at 10 % of the full brightness.
+const OFF: u32 = 0
+const GREEN: u32 = 24 << 24
+const RED: u32 = 24 << 16
+const BLUE: u32 = 24 << 8
+
+const SECOND: u64 = 1_000_000
+
+/// Everything that the main loop owns. `shim/start.S` reserves the memory, zeroed.
+@repr(C)
+pub struct App {
+    dev: dev.Dev
+    host: ble.Host
+    cell: cell.Cell
+    gauge: gauge.Gauge
+    flash: flash.Flash
+    packet: ble.Packet
+
+    /// What the LED shows now, the color of the state, and the next change of a blink.
+    led: u32
+    color: u32
+    led_at: u64
+
+    /// The USB host checks. A connected host would lose the port in light sleep.
+    usb: bool
+    usb_frame: u32
+    usb_at: u64
+
+    /// The last notification was a measurement.
+    measured: bool
+    /// When a ready deep sleep starts, or 0.
+    off_at: u64
+}
+
+/// Memory that `shim/start.S` reserves for `App`.
+pub const MEMORY: u64 = 40960
+
+fn sooner(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+// --- Status LED ---
+
+fn App.light(mut a: App, color: u32) needs { hw.Hw } {
+    if a.led == color { return }
+    a.led = color
+    chip.led(color)
+    // The LED latches the color after 80 µs.
+    hw.Hw.delay_us(100)
+}
+
+/// Blue while disconnected, green while connected, red on a low battery, off before the sleep. A new color
+/// stays on for a moment, then only flashes, as the LED would use more than the sleeping chip.
+fn App.run_led(mut a: App, now: u64) -> u64 needs { hw.Hw } {
+    if a.dev.sleep != dev.AWAKE {
+        if !a.dev.led_ready {
+            a.color = OFF
+            a.light(OFF)
+            a.dev.led_ready = true
+            a.dev.settle()
+        }
+        return std.u64.MAX
+    }
+    let low = a.dev.battery_mv <= dev.LOW_BATTERY_LED_MV
+    let color = if low { RED } else if a.dev.connected { GREEN } else { BLUE }
+    let on = if low { SECOND / 4 } else { SECOND / 20 }
+    if a.color != color {
+        a.color = color
+        a.light(color)
+        a.led_at = now + (if low { on } else { SECOND * 2 })
+    } else if now >= a.led_at {
+        let lit = a.led != OFF
+        a.light(if lit { OFF } else { color })
+        a.led_at = now + (if !lit { on } else if low { SECOND - on } else { SECOND * 3 - on })
+    }
+    a.led_at
+}
+
+// --- BLE ---
+
+/// Handles the packets of the controller.
+fn App.receive(mut a: App, now: u64) needs { hw.Hw } {
+    while kernel.hci_read(mut a.packet) {
+        let e = a.host.receive(a.packet, now)
+        if e == ble.CONNECTED {
+            a.cell.ring.clear()
+            a.dev.connected_now(now)
+        } else if e == ble.DISCONNECTED {
+            a.cell.ring.clear()
+            a.dev.disconnected(now)
+        } else if e == ble.COMMAND {
+            if a.dev.control(a.host.cmd, a.host.cmd_n, now) { a.host.disconnect() }
+        }
+    }
+    if a.host.fault { kernel.restart() }
+    a.host.tick(now)
+}
+
+/// Builds the next notification: responses and measurements take turns.
+fn App.notification(mut a: App) -> bool {
+    let samples = a.cell.ring.committed
+    let max = dev.samples_per_packet(a.host.mtu)
+    if samples > max { samples = max }
+    if a.dev.out_len != 0 && (samples == 0 || a.measured) {
+        a.measured = false
+        let i = a.dev.out_head
+        a.packet.n = ble.VALUE
+        for k in 0..a.dev.out[i].len { a.packet.put(a.dev.out[i].b[k].to_u32()) }
+        a.dev.drop_response()
+        return true
+    }
+    if samples == 0 { return false }
+    a.measured = true
+    a.packet.n = ble.VALUE
+    a.packet.put(dev.R_WEIGHT.to_u32())
+    a.packet.put(8 * samples)
+    for k in 0..samples {
+        let i = (a.cell.ring.head + k) % 2400
+        a.packet.put32(a.cell.ring.kg[i].to_bits())
+        a.packet.put32(a.cell.ring.time[i])
+    }
+    a.cell.ring.drop(samples)
+    true
+}
+
+/// Sends while the controller takes packets.
+fn App.transmit(mut a: App) needs { hw.Hw } {
+    a.host.set_measuring(a.dev.measuring)
+    if a.dev.sleep == dev.REQUESTED { a.host.disconnect() }
+    while radio.ready() {
+        a.dev.pump_replies()
+        if !a.host.next(mut a.packet) {
+            if !a.host.subscribed {
+                // Nobody listens.
+                a.dev.out_len = 0
+                a.cell.ring.drop(a.cell.ring.committed)
+                if a.dev.gen == 0 { return }
+                continue
+            }
+            if !a.host.can_notify() || !a.notification() { return }
+            a.host.notify(mut a.packet)
+        }
+        radio.send(a.packet)
+    }
+}
+
+// --- Sleep ---
+
+fn App.run_usb(mut a: App, now: u64) needs { hw.Hw } {
+    if now < a.usb_at { return }
+    a.usb_at = now + SECOND
+    let frame = chip.usb_frame()
+    a.usb = frame != a.usb_frame
+    a.usb_frame = frame
+}
+
+/// Requests the idle sleep, and starts a deep sleep that has been ready for 20 ms, as a connection can
+/// still cancel it.
+fn App.run_sleep(mut a: App, now: u64) -> u64 needs { hw.Hw } {
+    if a.dev.sleep == dev.READY {
+        if a.off_at == 0 { a.off_at = now + 20_000 }
+        if now >= a.off_at { sleep.deep() }
+        return a.off_at
+    }
+    a.off_at = 0
+    let at = a.dev.idle_deadline()
+    if at == 0 { return std.u64.MAX }
+    if now < at { return at }
+    a.dev.request_sleep(dev.IDLE)
+    now
+}
+
+// --- Main loop ---
+
+@c_fn("cb_app", signal_safe: true)
+pub fn app(mut a: App) needs { hw.Hw } {
+    if std.mem.size_of<App>() > MEMORY { kernel.restart() }
+    chip.init()
+    kernel.init()
+    sleep.init()
+    hw.Hw.irq_restore(8)
+
+    let start = kernel.now()
+    a.dev.init(start)
+    flash.load(mut a.flash, mut a.dev)
+    hw.pin_write(2, 0)
+    hw.pin_output(2, 128, false)
+    cell.init(mut a.cell)
+    gauge.init()
+    a.host.init()
+    a.usb = true
+    a.usb_frame = chip.usb_frame()
+    a.usb_at = start + SECOND
+    radio.init()
+
+    while true {
+        let now = kernel.now()
+        a.receive(now)
+        let due = cell.run(mut a.cell, mut a.dev)
+        gauge.run(mut a.gauge, mut a.dev, now)
+        due = sooner(due, a.gauge.at)
+        due = sooner(due, flash.run(mut a.flash, mut a.dev, now))
+        a.run_usb(now)
+        // Without a host, the check is no reason to wake up.
+        if a.usb { due = sooner(due, a.usb_at) }
+        due = sooner(due, a.run_led(now))
+        due = sooner(due, a.run_sleep(now))
+        a.transmit()
+        if a.host.timer != 0 { due = sooner(due, a.host.timer) }
+        kernel.wait(due, !a.usb && !a.cell.on)
+    }
+}
+
+extern service Entry {
+    @c_symbol("cb_app")
+    fn app() -> std.ffi.CFn<fn(mut App)>;
+}
+
+/// Never runs: `_start` in `shim/start.S` calls `app`. It keeps the functions in the build that only the
+/// tables in `shim/start.S` and the radio library refer to.
+pub fn main() {
+    provide { hw.Hw, Entry } {
+        let _app = Entry.app()
+        let _trap = kernel.trap(0, 0)
+        let _int_off = kernel.int_off()
+        let _int_on = kernel.int_on()
+        let _yield_now = kernel.yield_now()
+        let _in_isr = kernel.in_isr()
+        let _int_alloc = kernel.int_alloc(0, 0, 0, 0, 0)
+        let _int_set = kernel.int_set(0, 0, 0)
+        let _task_new = kernel.task_new(0, 0, 0, 0, 0, 0, 0)
+        let _sem_new = kernel.sem_new(0, 0)
+        let _sem_take = kernel.sem_take(0, 0)
+        let _sem_give = kernel.sem_give(0)
+        let _sem_take_isr = kernel.sem_take_isr(0, 0)
+        let _sem_give_isr = kernel.sem_give_isr(0, 0)
+        let _queue_new = kernel.queue_new(0, 0)
+        let _queue_send = kernel.queue_send(0, 0, 0)
+        let _queue_recv = kernel.queue_recv(0, 0, 0)
+        let _queue_send_isr = kernel.queue_send_isr(0, 0, 0)
+        let _queue_recv_isr = kernel.queue_recv_isr(0, 0, 0)
+        let _malloc = kernel.malloc(0)
+        let _free = kernel.free(0)
+        let _hci_received = kernel.hci_received(0, 0)
+        let _hci_sent = kernel.hci_sent()
+        let _time = kernel.time()
+        let _nop = kernel.nop()
+        let _zero = kernel.zero()
+        let _fatal = kernel.fatal()
+        let _phy_enter_critical = radio.phy_enter_critical()
+        let _phy_exit_critical = radio.phy_exit_critical(0)
+        let _lp_to_hus = radio.lp_to_hus(0, 0)
+        let _hus_to_lp = radio.hus_to_lp(0)
+        let _sleep_check = radio.sleep_check(0)
+        let _sleep_1 = radio.sleep_1(0)
+        let _sleep_2 = radio.sleep_2()
+        let _wake_3 = radio.wake_3()
+        let _wake_request = radio.wake_request()
+        let _bt_off = radio.bt_off()
+        let _bt_on = radio.bt_on()
+        let _rom_ready = radio.rom_ready()
+        let _rand = radio.rand()
+        let _mac = radio.mac(0)
+        let _light_sleep = sleep.light_sleep(0)
+    }
+}

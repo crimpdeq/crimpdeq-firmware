@@ -1,0 +1,139 @@
+/// Access to the ESP32-C3: memory, CPU, ROM functions and the radio library. The rest of the hardware
+/// code is Blood on top of this service. `shim/` implements the `hw_*` symbols.
+namespace hw
+
+pub extern service Hw {
+    fn r32(a: u32) -> u32 = "hw_r32";
+    fn w32(a: u32, v: u32) = "hw_w32";
+    fn r16(a: u32) -> u32 = "hw_r16";
+    fn w16(a: u32, v: u32) = "hw_w16";
+    fn r8(a: u32) -> u32 = "hw_r8";
+    fn w8(a: u32, v: u32) = "hw_w8";
+
+    fn irq_off() -> u32 = "hw_irq_off";
+    fn irq_restore(previous: u32) = "hw_irq_restore";
+    fn switch() = "hw_switch";
+    fn idle() = "hw_idle";
+    fn call(f: u32, a: u32) -> u32 = "hw_call";
+    fn delay_us(us: u32) = "ets_delay_us";
+    fn reset() = "software_reset";
+    fn set_ticks_per_us(mhz: u32) = "ets_update_cpu_frequency";
+
+    fn load_packet(mut p: ble.Packet, from: u32, n: u32) = "hw_load";
+    fn store_packet(to: u32, p: ble.Packet, n: u32) = "hw_store";
+    fn copy(to: u32, from: u32, n: u32) = "hw_move";
+
+    fn flash_read(a: u32, mut s: persist.Slot, n: u32) -> u32 = "hw_flash_read";
+    fn flash_write(a: u32, mut s: persist.Slot, n: u32) -> u32 = "hw_flash_write";
+    fn flash_erase(sector: u32) -> u32 = "hw_flash_erase";
+    fn led(grb: u32) = "hw_led";
+    fn light_sleep(until: u64) -> u32 = "cb_iram_light_sleep";
+
+    // Addresses.
+    fn kernel() -> u32 = "hw_kernel";
+    fn rx() -> u32 = "hw_rx";
+    fn tx() -> u32 = "hw_tx";
+    fn heap() -> u32 = "hw_heap";
+    fn heap_end() -> u32 = "hw_heap_end";
+    fn osi() -> u32 = "hw_osi";
+    fn vhci() -> u32 = "hw_vhci";
+    fn bt_config() -> u32 = "hw_bt_config";
+    fn phy_init() -> u32 = "hw_phy_init";
+    fn phy_cal() -> u32 = "hw_phy_cal";
+    fn phy_regs() -> u32 = "hw_phy_regs";
+    fn retention() -> u32 = "hw_retention";
+
+    // Analog registers.
+    fn i2c_write(block: u32, host: u32, reg: u32, msb: u32, lsb: u32, v: u32) = "rom_i2c_writeReg_Mask";
+
+    // BLE controller. Booleans are 0 or 1.
+    fn bt_rom_data_init() = "btdm_controller_rom_data_init";
+    fn bt_osi_register(table: u32) -> u32 = "btdm_osi_funcs_register";
+    fn bt_init(config: u32) -> u32 = "btdm_controller_init";
+    fn bt_enable(mode: u32) -> u32 = "btdm_controller_enable";
+    fn bt_enable_sleep(on: u32) = "btdm_controller_enable_sleep";
+    fn bt_clock_select(source: u32) -> u32 = "btdm_lpclk_select_src";
+    fn bt_clock_div(div: u32) -> u32 = "btdm_lpclk_set_div";
+    fn bt_clock_sync() -> u32 = "btdm_sleep_clock_sync";
+    fn bt_wake() = "btdm_wakeup_request";
+    fn bt_waking(on: u32) = "btdm_in_wakeup_requesting_set";
+    fn bt_awake() -> u32 = "btdm_power_state_active";
+    fn bt_coex_init() = "coex_pti_v2";
+    fn hci_register(callbacks: u32) -> u32 = "API_vhci_host_register_callback";
+    fn hci_ready() -> u32 = "API_vhci_host_check_send_available";
+    fn hci_send(p: u32, n: u32) = "API_vhci_host_send_packet";
+    fn rom_base() = "ble_base_funcs_reset";
+    fn rom_42_adv() = "ble_42_adv_funcs_reset";
+    fn rom_ext_adv() = "ble_ext_adv_funcs_reset";
+    fn rom_dtm() = "ble_dtm_funcs_reset";
+    fn rom_scan() = "ble_scan_funcs_reset";
+    fn rom_ext_scan() = "ble_ext_scan_funcs_reset";
+    fn rom_enc() = "ble_enc_funcs_reset";
+    fn rom_init() = "ble_init_funcs_reset";
+    fn rom_con() = "ble_con_funcs_reset";
+
+    // PHY.
+    fn phy_param(p: u32) = "phy_init_param_set";
+    fn phy_usb(on: u32) = "phy_bbpll_en_usb";
+    fn phy_start(init: u32, cal: u32, mode: u32) -> u32 = "register_chipv7_phy";
+    fn phy_wake() = "phy_wakeup_init";
+    fn phy_backup(save: u32, regs: u32) = "phy_dig_reg_backup";
+    fn phy_close() = "phy_close_rf";
+    fn phy_tsens_off() = "phy_xpd_tsens";
+    fn phy_hop_wait() = "phy_wait_freq_hw_hop_done";
+}
+
+/// Clears bits, then sets bits of a register.
+pub fn edit(a: u32, clear: u32, set: u32) needs { Hw } { Hw.w32(a, Hw.r32(a) & ~clear | set) }
+
+pub fn set(a: u32, bits: u32) needs { Hw } { Hw.w32(a, Hw.r32(a) | bits) }
+
+pub fn clear(a: u32, bits: u32) needs { Hw } { Hw.w32(a, Hw.r32(a) & ~bits) }
+
+// Register blocks.
+pub const SPI1: u32 = 0x6000_2000
+pub const SPI0: u32 = 0x6000_3000
+pub const GPIO: u32 = 0x6000_4000
+pub const FE2: u32 = 0x6000_5000
+pub const FE: u32 = 0x6000_6000
+pub const RTC: u32 = 0x6000_8000
+pub const EFUSE: u32 = 0x6000_8800
+pub const IO_MUX: u32 = 0x6000_9000
+pub const NRX: u32 = 0x6001_CC00
+pub const BB: u32 = 0x6001_D000
+pub const TIMG0: u32 = 0x6001_F000
+pub const TIMG1: u32 = 0x6002_0000
+pub const SYSTIMER: u32 = 0x6002_3000
+pub const SPI2: u32 = 0x6002_4000
+pub const APB_CTRL: u32 = 0x6002_6000
+pub const USB: u32 = 0x6004_3000
+pub const SYSTEM: u32 = 0x600C_0000
+pub const INTERRUPT: u32 = 0x600C_2000
+pub const EXTMEM: u32 = 0x600C_4000
+
+// --- GPIO ---
+
+/// Drives a pin, 0 or 1.
+pub fn pin_write(pin: u32, level: u32) needs { Hw } { Hw.w32(GPIO + (if level != 0 { 0x8 } else { 0xC }), 1 << pin) }
+
+pub fn pin_read(pin: u32) -> u32 needs { Hw } { Hw.r32(GPIO + 0x3C) >> pin & 1 }
+
+pub const PULL_UP: u32 = 0x100
+const INPUT: u32 = 0x200
+const AS_GPIO: u32 = 0x1000
+const DRIVE: u32 = 0x800
+
+/// Connects a pin as an input, with `PULL_UP` or 0.
+pub fn pin_input(pin: u32, pull: u32) needs { Hw } {
+    Hw.w32(GPIO + 0x28, 1 << pin)
+    Hw.w32(IO_MUX + 4 + 4 * pin, AS_GPIO | DRIVE | INPUT | pull)
+}
+
+/// Connects a pin as an output of a GPIO matrix signal; 128 is the GPIO register. The input stays on, so
+/// that open-drain pins can be read.
+pub fn pin_output(pin: u32, signal: u32, open_drain: bool) needs { Hw } {
+    Hw.w32(GPIO + 0x74 + 4 * pin, if open_drain { 4 } else { 0 })
+    Hw.w32(GPIO + 0x554 + 4 * pin, signal | 0x200)
+    Hw.w32(GPIO + 0x24, 1 << pin)
+    Hw.w32(IO_MUX + 4 + 4 * pin, AS_GPIO | DRIVE | (if open_drain { INPUT } else { 0 }))
+}

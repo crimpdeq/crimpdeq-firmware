@@ -1,0 +1,163 @@
+namespace dev_tests
+
+priv fn new_dev() -> dev.Dev {
+    let c = dev.Cmd { op: 0, arg: 0 }
+    let s = dev.Dev {
+        record: cal.Record.new(), rate: 0, rate_dirty: false, record_dirty: false,
+        cmds: [c; 4], cmd_head: 0, cmd_len: 0,
+        out: [wire.Payload.new(); 16], out_head: 0, out_len: 0,
+        gen: 0, gen_index: 0, removed: 0, last_op: 0, last: cal.Outcome { status: 0, error: 0 },
+        tare: 0, shift: 0.0, tare_kg: 0.0, measuring: false, start_us: 0, epoch: 0,
+        battery_mv: 0, battery_known: false, soc: 0, charging: false, gauge_check: false,
+        connected: false, active_us: 0, sleep: 0, reason: 0, cell_ready: false, led_ready: false,
+    }
+    s.init(0)
+    s.connected_now(0)
+    s
+}
+
+priv fn write(mut s: dev.Dev, op: u8, a: u8, b: u8, n: u32) -> bool {
+    s.control([op, a, b, 0, 0, 0, 0, 0, 0, 0, 0, 0], n, 1_000_000)
+}
+
+/// Checks and removes the oldest response.
+priv fn expect(mut s: dev.Dev, code: u8, len: u8, first: u8) -> bool {
+    if s.out_len == 0 { return false }
+    let p = s.out[s.out_head]
+    s.drop_response()
+    p.b[0] == code && p.b[1] == len && p.len == len.to_u32() + 2 && (len == 0 || p.b[2] == first)
+}
+
+test "information responses have the documented layout" {
+    let s = new_dev()
+    let _a = write(mut s, dev.APP_VERSION, 0, 0, 1)
+    let _b = write(mut s, dev.PROGRESSOR_ID, 0, 0, 1)
+    let _c = write(mut s, dev.BATTERY_VOLTAGE, 0, 0, 1)
+    assert expect(mut s, 0, 5, '2')
+    assert expect(mut s, 0, 6, 0xAA)
+    assert expect(mut s, 0, 4, 0xCC)
+    assert s.out_len == 0
+}
+
+test "the battery status is silent until the gauge answers" {
+    let s = new_dev()
+    let _a = write(mut s, dev.BATTERY_STATUS, 0, 0, 1)
+    assert s.out_len == 0
+    s.battery_known = true
+    s.soc = 87
+    let _b = write(mut s, dev.BATTERY_STATUS, 0, 0, 1)
+    assert expect(mut s, 8, 2, 87)
+}
+
+test "the sample rate accepts supported rates only" {
+    let s = new_dev()
+    let _a = write(mut s, dev.SET_SAMPLE_RATE, 0xE8, 3, 3)
+    assert expect(mut s, 7, 2, 0xE8)
+    assert s.sps() == 1000 && s.rate_dirty && s.batch() == 30
+    let _b = write(mut s, dev.SET_SAMPLE_RATE, 100, 0, 3)
+    assert expect(mut s, 7, 2, 0xE8)
+    let _c = write(mut s, dev.SET_SAMPLE_RATE, 20, 0, 2)
+    assert s.out_len == 0 && s.sps() == 1000
+}
+
+test "start and stop control the measurement, and shutdown closes the link" {
+    let s = new_dev()
+    assert !write(mut s, dev.START, 0, 0, 1)
+    assert s.measuring && s.start_us == 1_000_000 && s.epoch == 1
+    assert s.idle_deadline() == 0
+    assert !write(mut s, dev.STOP, 0, 0, 1)
+    assert !s.measuring
+    assert write(mut s, dev.SHUTDOWN, 0, 0, 1)
+}
+
+test "invalid calibration weights are ignored" {
+    let s = new_dev()
+    let nan = std.f32.NAN.to_bits()
+    let _a = s.control([dev.ADD_POINT, nan.to_u8(), (nan >> 8).to_u8(), (nan >> 16).to_u8(), (nan >> 24).to_u8(), 0, 0, 0, 0, 0, 0, 0], 5, 0)
+    let _b = s.control([dev.ADD_POINT, 0, 0, 0x80, 0xBF, 0, 0, 0, 0, 0, 0, 0], 5, 0)
+    let _c = s.control([dev.ADD_POINT, 0, 0, 0x80, 0x3F, 0, 0, 0, 0, 0, 0, 0], 4, 0)
+    assert s.cmd_len == 0
+    let _d = s.control([dev.ADD_POINT, 0, 0, 0x80, 0x3F, 0, 0, 0, 0, 0, 0, 0], 5, 0)
+    assert s.cmd_len == 1 && s.next_command().arg == 0x3F80_0000 && s.cmd_len == 0
+}
+
+test "a removal is always answered" {
+    let s = new_dev()
+    let _a = write(mut s, dev.REMOVE_POINT, 0, 0, 1)
+    assert expect(mut s, 9, 1, 0)
+    for _i in 0u32..4 { let _q = write(mut s, dev.TARE, 0, 0, 1) }
+    let _b = write(mut s, dev.REMOVE_POINT, 0, 0, 2)
+    assert expect(mut s, 9, 1, 0) && s.cmd_len == 4
+    s.cmd_len = 0
+    let _c = write(mut s, dev.REMOVE_POINT, 3, 0, 2)
+    s.run(s.next_command())
+    s.pump_replies()
+    assert expect(mut s, 9, 1, 0) && s.out_len == 0 && !s.record_dirty
+}
+
+test "a stored point answers with the factor and the points" {
+    let s = new_dev()
+    s.sampled(dev.Cmd { op: dev.ADD_POINT, arg: 0 }, true, 1000.0)
+    s.sampled(dev.Cmd { op: dev.ADD_POINT, arg: 0x4120_0000 }, true, 101000.0)
+    assert s.record_dirty
+    s.pump_replies()
+    assert s.out_len == 3
+    assert (s.record.curve.legacy_factor() - 0.1).abs() < 0.0001
+    s.set_tare(1000)
+    assert (s.weight(51000) - 5.0).abs() < 0.001
+}
+
+test "details wait for space in the response queue" {
+    let s = new_dev()
+    for i in 0u32..20 { s.sampled(dev.Cmd { op: dev.ADD_POINT, arg: i.to_f32().to_bits() }, true, i.to_f32() * 10000.0) }
+    s.run(dev.Cmd { op: dev.GET_DETAILS, arg: 0 })
+    let sent: u32 = 0
+    let kind: u8 = 0
+    loop {
+        s.pump_replies()
+        if s.out_len == 0 { break }
+        kind = s.out[s.out_head].b[2]
+        s.drop_response()
+        sent += 1
+    }
+    assert sent == 26 && kind == 6
+    s.sampled(dev.Cmd { op: dev.ADD_POINT, arg: 0 }, false, 0.0)
+    assert s.last.error == cal.POINT_LIMIT_REACHED
+}
+
+test "activity cancels an idle sleep but not a low battery sleep" {
+    let s = new_dev()
+    assert s.idle_deadline() == 600_000_000
+    s.request_sleep(dev.IDLE)
+    let _a = write(mut s, dev.BATTERY_VOLTAGE, 0, 0, 1)
+    assert s.sleep == dev.REQUESTED
+    let _b = write(mut s, 0xFF, 0, 0, 1)
+    assert s.sleep == dev.AWAKE
+    s.request_sleep(dev.LOW_BATTERY)
+    let _c = write(mut s, dev.TARE, 0, 0, 1)
+    assert s.sleep == dev.REQUESTED
+}
+
+test "sleep waits for the link, the peripherals and the flash" {
+    let s = new_dev()
+    s.request_sleep(dev.LOW_BATTERY)
+    s.cell_ready = true
+    s.led_ready = true
+    s.record_dirty = true
+    s.settle()
+    assert s.sleep == dev.REQUESTED
+    s.disconnected(5)
+    assert s.sleep == dev.REQUESTED
+    s.record_dirty = false
+    s.settle()
+    assert s.sleep == dev.READY
+    s.connected_now(6)
+    assert s.sleep == dev.REQUESTED
+}
+
+test "packets hold 1 to 30 samples" {
+    assert dev.samples_per_packet(23) == 2
+    assert dev.samples_per_packet(5) == 1
+    assert dev.samples_per_packet(247) == 30
+    assert dev.samples_per_packet(517) == 30
+}

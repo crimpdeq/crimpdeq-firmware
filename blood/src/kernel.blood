@@ -1,0 +1,508 @@
+/// The scheduler, interrupts, time and heap.
+///
+/// There are two threads: the main loop, and the task that the BLE controller creates, which runs
+/// whenever it does not wait. Every trap ends in the choice of the thread to resume, and a thread
+/// gives way with a trap of its own (`Hw.switch`). Interrupts do not nest.
+///
+/// What interrupts and threads share is in the kernel block, which is only accessed by address, so
+/// that the compiler cannot cache it.
+namespace kernel
+
+// Offsets in the kernel block.
+const CURRENT: u32 = 0
+/// Saved stack pointers of the main loop and of the controller task (0 until it is created).
+const SP: u32 = 4
+/// What the controller task waits for (0 when it can run), and until when (0 for no limit).
+const WAIT: u32 = 12
+pub const WAIT_END: u32 = 16
+/// Depth of the critical sections of the controller, and the interrupt state outside of them.
+const DEPTH: u32 = 24
+const OUTER: u32 = 28
+const IN_ISR: u32 = 32
+/// Set when the main loop has something to do.
+const EVENT: u32 = 36
+/// Handlers of the controller, with their argument: for its CPU interrupts 5 and 8.
+const HANDLERS: u32 = 40
+/// When the controller wakes up by itself, or 0 while it is awake.
+pub const CONTROLLER_WAKE: u32 = 56
+/// Set while the controller reads the packet at `Hw.tx()`.
+pub const SENDING: u32 = 64
+/// Bit 0: the PHY is on. Bit 1: it was calibrated.
+pub const PHY: u32 = 68
+/// Ring of the received HCI packets: total bytes written and read.
+pub const RX_HEAD: u32 = 72
+pub const RX_TAIL: u32 = 76
+/// Ring of the raw samples: total samples written and read, then code and time (µs) of 64 samples.
+pub const RAW_HEAD: u32 = 80
+pub const RAW_TAIL: u32 = 84
+/// Conversions that end before this time are stale.
+pub const RAW_FROM: u32 = 88
+/// Period of the slow clock in µs, as a fraction of 2^19.
+pub const SLOW_PERIOD: u32 = 96
+pub const RAW: u32 = 128
+pub const RAW_SIZE: u32 = 64
+
+const RX_SIZE: u32 = 8192
+
+// Offsets in the context that a trap saves.
+const A0: u32 = 24
+const MEPC: u32 = 112
+const MSTATUS: u32 = 116
+const CONTEXT: u32 = 128
+
+const ECALL: u32 = 11
+const ALARM: u32 = 4
+const DATA_READY: u32 = 3
+
+pub fn get(at: u32) -> u32 needs { hw.Hw } { hw.Hw.r32(hw.Hw.kernel() + at) }
+
+pub fn put(at: u32, v: u32) needs { hw.Hw } { hw.Hw.w32(hw.Hw.kernel() + at, v) }
+
+pub fn get64(at: u32) -> u64 needs { hw.Hw } { get(at).to_u64() | get(at + 4).to_u64() << 32 }
+
+pub fn put64(at: u32, v: u64) needs { hw.Hw } {
+    put(at, v.to_u32())
+    put(at + 4, (v >> 32).to_u32())
+}
+
+/// Stops on a state that cannot be handled: the trap handler restarts the chip.
+pub fn restart() needs { hw.Hw } {
+    hw.Hw.reset()
+    while true {}
+}
+
+// --- Time ---
+
+/// Time since boot in 1/16 µs.
+pub fn ticks() -> u64 needs { hw.Hw } {
+    // The interrupt handlers latch the counter too.
+    let irq = hw.Hw.irq_off()
+    hw.Hw.w32(hw.SYSTIMER + 0x4, 1 << 30)
+    while hw.Hw.r32(hw.SYSTIMER + 0x4) & 1 << 29 == 0 {}
+    let high = hw.Hw.r32(hw.SYSTIMER + 0x40).to_u64()
+    let low = hw.Hw.r32(hw.SYSTIMER + 0x44).to_u64()
+    hw.Hw.irq_restore(irq)
+    high << 32 | low
+}
+
+/// Time since boot in µs.
+pub fn now() -> u64 needs { hw.Hw } { ticks() >> 4 }
+
+/// Raises the alarm interrupt at `at` µs, or at the end of the wait of the controller task.
+fn arm(at: u64) needs { hw.Hw } {
+    let end = get64(WAIT_END)
+    let t = (if end != 0 && end < at { end } else { at }) << 4
+    hw.clear(hw.SYSTIMER, 1 << 24)
+    hw.Hw.w32(hw.SYSTIMER + 0x1C, (t >> 32).to_u32() & 0xF_FFFF)
+    hw.Hw.w32(hw.SYSTIMER + 0x20, t.to_u32())
+    hw.Hw.w32(hw.SYSTIMER + 0x50, 1)
+    hw.set(hw.SYSTIMER, 1 << 24)
+}
+
+// --- Interrupts ---
+
+/// Connects an interrupt source to a CPU interrupt.
+pub fn route(source: u32, line: u32) needs { hw.Hw } {
+    let irq = hw.Hw.irq_off()
+    hw.Hw.w32(hw.INTERRUPT + 4 * source, line)
+    hw.Hw.w32(hw.INTERRUPT + 0x114 + 4 * line, 1)
+    hw.set(hw.INTERRUPT + 0x104, 1 << line)
+    hw.Hw.irq_restore(irq)
+}
+
+pub fn init() needs { hw.Hw } {
+    // All CPU interrupts are level triggered.
+    hw.Hw.w32(hw.INTERRUPT + 0x104, 0)
+    hw.Hw.w32(hw.INTERRUPT + 0x108, 0)
+    hw.Hw.w32(hw.INTERRUPT + 0x194, 1)
+    for i in 0u32..62 { hw.Hw.w32(hw.INTERRUPT + 4 * i, 0) }
+    // The timer runs on, also while the CPU waits for an interrupt.
+    hw.edit(hw.SYSTIMER, 1 << 28 | 1 << 24, 1 << 30 | 1 << 31)
+    hw.Hw.w32(hw.SYSTIMER + 0x34, 0)
+    hw.Hw.w32(hw.SYSTIMER + 0x6C, 7)
+    hw.Hw.w32(hw.SYSTIMER + 0x64, 1)
+    route(37, ALARM)
+    route(16, DATA_READY)
+    let start = hw.Hw.heap() + 4
+    hw.Hw.w32(start, (hw.Hw.heap_end() - start - 4) & ~7)
+}
+
+/// Handles a trap on the interrupt stack. `sp` is the saved context; returns the one to resume.
+@c_fn("cb_iram_trap", signal_safe: true)
+pub fn trap(sp: u32, cause: u32) -> u32 needs { hw.Hw } {
+    if cause == ECALL {
+        hw.Hw.w32(sp + MEPC, hw.Hw.r32(sp + MEPC).wrapping_add(4))
+    } else {
+        put(IN_ISR, 1)
+        let line = cause & 31
+        if line == ALARM {
+            hw.Hw.w32(hw.SYSTIMER + 0x6C, 1)
+            let end = get64(WAIT_END)
+            if end != 0 && now() >= end { put(WAIT, 0) }
+        } else if line == DATA_READY {
+            cell.data_ready()
+        } else {
+            let h = HANDLERS + (if line == 8 { 8 } else { 0 })
+            let _r = hw.Hw.call(get(h), get(h + 4))
+        }
+        put(IN_ISR, 0)
+    }
+    put(SP + 4 * get(CURRENT), sp)
+    let next: u32 = if task_ready() { 1 } else { 0 }
+    put(CURRENT, next)
+    get(SP + 4 * next)
+}
+
+fn task_ready() -> bool needs { hw.Hw } { get(WAIT) == 0 && get(SP + 4) != 0 }
+
+/// Lets the controller task run if it can, unless that must wait for the end of an interrupt handler or
+/// of a critical section.
+fn give_way() needs { hw.Hw } { if task_ready() && get(CURRENT) == 0 && get(IN_ISR) == 0 && get(DEPTH) == 0 { hw.Hw.switch() } }
+
+/// Notes that the main loop has something to do.
+pub fn signal() needs { hw.Hw } { put(EVENT, 1) }
+
+/// Waits for an event or until `at` µs, in light sleep when `may_sleep` allows it.
+pub fn wait(at: u64, may_sleep: bool) needs { hw.Hw } {
+    loop {
+        let irq = hw.Hw.irq_off()
+        let event = get(EVENT)
+        put(EVENT, 0)
+        // The margin covers the time that it takes to arm the alarm.
+        if event != 0 || now() + 8 >= at {
+            hw.Hw.irq_restore(irq)
+            return
+        }
+        if !may_sleep || !sleep.light(at) {
+            arm(at)
+            hw.Hw.idle()
+        }
+        hw.Hw.irq_restore(8)
+    }
+}
+
+// --- Critical sections of the controller ---
+
+@c_fn("cb_iram_int_off", signal_safe: true)
+pub fn int_off() -> u32 needs { hw.Hw } {
+    let irq = hw.Hw.irq_off()
+    let depth = get(DEPTH)
+    if depth == 0 { put(OUTER, irq) }
+    put(DEPTH, depth + 1)
+    0
+}
+
+@c_fn("cb_iram_int_on", signal_safe: true)
+pub fn int_on() -> u32 needs { hw.Hw } {
+    let depth = get(DEPTH) - 1
+    put(DEPTH, depth)
+    if depth == 0 {
+        let irq = get(OUTER)
+        give_way()
+        hw.Hw.irq_restore(irq)
+    }
+    0
+}
+
+@c_fn("cb_yield", signal_safe: true)
+pub fn yield_now() -> u32 needs { hw.Hw } {
+    give_way()
+    0
+}
+
+@c_fn("cb_in_isr", signal_safe: true)
+pub fn in_isr() -> u32 needs { hw.Hw } { get(IN_ISR) }
+
+@c_fn("cb_int_alloc", signal_safe: true)
+pub fn int_alloc(_cpu: u32, n: u32, f: u32, arg: u32, _handle: u32) -> u32 needs { hw.Hw } { int_set(n, f, arg) }
+
+/// Installs a handler of the controller. It names its interrupts 5 (BT MAC and baseband) and 8 (BLE MAC).
+@c_fn("cb_int_set", signal_safe: true)
+pub fn int_set(n: u32, f: u32, arg: u32) -> u32 needs { hw.Hw } {
+    let h = HANDLERS + (if n == 8 { 8 } else { 0 })
+    put(h, f)
+    put(h + 4, arg)
+    if n == 8 {
+        route(8, 8)
+    } else {
+        route(7, 5)
+        route(5, 5)
+    }
+    0
+}
+
+// --- Threads ---
+
+/// Creates the controller task, which preempts the main loop from now on.
+@c_fn("cb_task_new", signal_safe: true)
+pub fn task_new(f: u32, _name: u32, stack: u32, arg: u32, _priority: u32, handle: u32, _core: u32) -> u32 needs { hw.Hw } {
+    let bottom = malloc(stack)
+    if bottom == 0 || get(SP + 4) != 0 { restart() }
+    let sp = (bottom + stack & ~15) - CONTEXT
+    hw.Hw.w32(sp + A0, arg)
+    hw.Hw.w32(sp + MEPC, f)
+    // Machine mode, with interrupts on.
+    hw.Hw.w32(sp + MSTATUS, 0x1880)
+    if handle != 0 { hw.Hw.w32(handle, sp) }
+    put(SP + 4, sp)
+    give_way()
+    1
+}
+
+/// End of a wait of `ms`, which is 0xFFFF_FFFF for no limit (0).
+fn deadline(ms: u32) -> u64 needs { hw.Hw } { if ms == 0xFFFF_FFFF { 0 } else { now() + ms.to_u64() * 1000 } }
+
+/// Waits, with interrupts off, for `object` to change. Returns false after `end`.
+fn pause(object: u32, end: u64) -> bool needs { hw.Hw } {
+    if end != 0 && now() >= end { return false }
+    if get(CURRENT) == 1 {
+        put64(WAIT_END, end)
+        put(WAIT, object)
+        if end != 0 { arm(end) }
+        hw.Hw.switch()
+        put64(WAIT_END, 0)
+    } else if task_ready() {
+        hw.Hw.switch()
+    } else {
+        if end != 0 { arm(end) }
+        hw.Hw.idle()
+        let _irq = hw.Hw.irq_off()
+    }
+    true
+}
+
+/// Resumes the controller task if it waits for `object`.
+fn wake(object: u32) needs { hw.Hw } {
+    if get(WAIT) == object {
+        put(WAIT, 0)
+        give_way()
+    }
+}
+
+// --- Semaphores: count and limit ---
+
+@c_fn("cb_sem_new", signal_safe: true)
+pub fn sem_new(limit: u32, count: u32) -> u32 needs { hw.Hw } {
+    let s = malloc(8)
+    if s != 0 {
+        hw.Hw.w32(s, count)
+        hw.Hw.w32(s + 4, limit)
+    }
+    s
+}
+
+@c_fn("cb_sem_take", signal_safe: true)
+pub fn sem_take(s: u32, ms: u32) -> u32 needs { hw.Hw } {
+    let end = deadline(ms)
+    let irq = hw.Hw.irq_off()
+    let taken: u32 = 0
+    loop {
+        let n = hw.Hw.r32(s)
+        if n != 0 {
+            hw.Hw.w32(s, n - 1)
+            taken = 1
+            break
+        }
+        if !pause(s, end) { break }
+    }
+    hw.Hw.irq_restore(irq)
+    taken
+}
+
+@c_fn("cb_sem_give", signal_safe: true)
+pub fn sem_give(s: u32) -> u32 needs { hw.Hw } {
+    let irq = hw.Hw.irq_off()
+    let n = hw.Hw.r32(s)
+    let given: u32 = if n < hw.Hw.r32(s + 4) { 1 } else { 0 }
+    if given != 0 {
+        hw.Hw.w32(s, n + 1)
+        wake(s)
+    }
+    hw.Hw.irq_restore(irq)
+    given
+}
+
+/// Tells the controller whether its task must run after an interrupt, which it always does here.
+fn note_woken(woken: u32) needs { hw.Hw } { if woken != 0 { hw.Hw.w8(woken, if task_ready() { 1 } else { 0 }) } }
+
+@c_fn("cb_sem_take_isr", signal_safe: true)
+pub fn sem_take_isr(s: u32, woken: u32) -> u32 needs { hw.Hw } {
+    note_woken(woken)
+    sem_take(s, 0)
+}
+
+@c_fn("cb_sem_give_isr", signal_safe: true)
+pub fn sem_give_isr(s: u32, woken: u32) -> u32 needs { hw.Hw } {
+    let given = sem_give(s)
+    note_woken(woken)
+    given
+}
+
+// --- Queues: capacity, item size, first item, count, then the items ---
+
+@c_fn("cb_queue_new", signal_safe: true)
+pub fn queue_new(capacity: u32, size: u32) -> u32 needs { hw.Hw } {
+    let q = malloc(16 + capacity * size)
+    if q != 0 {
+        hw.Hw.w32(q, capacity)
+        hw.Hw.w32(q + 4, size)
+        hw.Hw.w32(q + 8, 0)
+        hw.Hw.w32(q + 12, 0)
+    }
+    q
+}
+
+@c_fn("cb_queue_send", signal_safe: true)
+pub fn queue_send(q: u32, item: u32, ms: u32) -> u32 needs { hw.Hw } {
+    let end = deadline(ms)
+    let capacity = hw.Hw.r32(q)
+    let size = hw.Hw.r32(q + 4)
+    let irq = hw.Hw.irq_off()
+    let sent: u32 = 0
+    loop {
+        let n = hw.Hw.r32(q + 12)
+        if n < capacity {
+            hw.Hw.copy(q + 16 + (hw.Hw.r32(q + 8) + n) % capacity * size, item, size)
+            hw.Hw.w32(q + 12, n + 1)
+            wake(q)
+            sent = 1
+            break
+        }
+        if !pause(q, end) { break }
+    }
+    hw.Hw.irq_restore(irq)
+    sent
+}
+
+@c_fn("cb_queue_recv", signal_safe: true)
+pub fn queue_recv(q: u32, item: u32, ms: u32) -> u32 needs { hw.Hw } {
+    let end = deadline(ms)
+    let size = hw.Hw.r32(q + 4)
+    let irq = hw.Hw.irq_off()
+    let received: u32 = 0
+    loop {
+        let n = hw.Hw.r32(q + 12)
+        if n != 0 {
+            let first = hw.Hw.r32(q + 8)
+            hw.Hw.copy(item, q + 16 + first * size, size)
+            hw.Hw.w32(q + 8, (first + 1) % hw.Hw.r32(q))
+            hw.Hw.w32(q + 12, n - 1)
+            wake(q)
+            received = 1
+            break
+        }
+        if !pause(q, end) { break }
+    }
+    hw.Hw.irq_restore(irq)
+    received
+}
+
+@c_fn("cb_queue_send_isr", signal_safe: true)
+pub fn queue_send_isr(q: u32, item: u32, woken: u32) -> u32 needs { hw.Hw } {
+    let sent = queue_send(q, item, 0)
+    note_woken(woken)
+    sent
+}
+
+@c_fn("cb_queue_recv_isr", signal_safe: true)
+pub fn queue_recv_isr(q: u32, item: u32, woken: u32) -> u32 needs { hw.Hw } {
+    let received = queue_recv(q, item, 0)
+    note_woken(woken)
+    received
+}
+
+// --- Heap ---
+// Blocks of a multiple of 8 bytes follow each other from `Hw.heap() + 4` to the end. Each starts with
+// its size, with bit 0 set while in use, so what follows the size is aligned to 8 bytes.
+
+/// Allocates zeroed memory, or returns 0.
+@c_fn("cb_malloc", signal_safe: true)
+pub fn malloc(size: u32) -> u32 needs { hw.Hw } {
+    let need = size + 11 & ~7
+    let end = hw.Hw.heap_end() - 8
+    let irq = hw.Hw.irq_off()
+    let b = hw.Hw.heap() + 4
+    let found: u32 = 0
+    while b < end {
+        let n = hw.Hw.r32(b)
+        if n & 1 == 0 {
+            // Merge the free blocks that follow.
+            while b + n < end && hw.Hw.r32(b + n) & 1 == 0 { n += hw.Hw.r32(b + n) }
+            if n >= need {
+                if n - need >= 16 {
+                    hw.Hw.w32(b + need, n - need)
+                    n = need
+                }
+                hw.Hw.w32(b, n | 1)
+                found = b + 4
+                break
+            }
+            hw.Hw.w32(b, n)
+        }
+        b += n & ~7
+    }
+    hw.Hw.irq_restore(irq)
+    if found != 0 { for i in 0..need / 4 - 1 { hw.Hw.w32(found + 4 * i, 0) } }
+    found
+}
+
+@c_fn("cb_free", signal_safe: true)
+pub fn free(p: u32) -> u32 needs { hw.Hw } {
+    if p != 0 { hw.Hw.w32(p - 4, hw.Hw.r32(p - 4) & ~1) }
+    0
+}
+
+// --- Received HCI packets, each after its length, padded to words ---
+
+/// Takes a packet from the controller. The host cannot ask for a packet again, so a full ring is fatal.
+@c_fn("cb_hci_received", signal_safe: true)
+pub fn hci_received(data: u32, n: u32) -> u32 needs { hw.Hw } {
+    let head = get(RX_HEAD)
+    let size = n + 7 & ~3
+    if head.wrapping_sub(get(RX_TAIL)) + size > RX_SIZE { restart() }
+    hw.Hw.w32(hw.Hw.rx() + head % RX_SIZE, n)
+    for i in 0..(n + 3) / 4 {
+        let a = data + 4 * i
+        let w = hw.Hw.r8(a) | hw.Hw.r8(a + 1) << 8 | hw.Hw.r8(a + 2) << 16 | hw.Hw.r8(a + 3) << 24
+        hw.Hw.w32(hw.Hw.rx() + head.wrapping_add(4 + 4 * i) % RX_SIZE, w)
+    }
+    put(RX_HEAD, head.wrapping_add(size))
+    signal()
+    0
+}
+
+/// Reads the next packet. Returns false when there is none.
+pub fn hci_read(mut p: ble.Packet) -> bool needs { hw.Hw } {
+    let tail = get(RX_TAIL)
+    if tail == get(RX_HEAD) { return false }
+    let n = hw.Hw.r32(hw.Hw.rx() + tail % RX_SIZE)
+    p.n = if n > 280 { 280 } else { n }
+    for i in 0..(p.n + 3) / 4 {
+        let w = hw.Hw.r32(hw.Hw.rx() + tail.wrapping_add(4 + 4 * i) % RX_SIZE)
+        for k in 0u32..4 { p.b[4 * i + k] = (w >> 8 * k).to_u8() }
+    }
+    put(RX_TAIL, tail.wrapping_add(n + 7 & ~3))
+    true
+}
+
+@c_fn("cb_hci_sent", signal_safe: true)
+pub fn hci_sent() -> u32 needs { hw.Hw } {
+    put(SENDING, 0)
+    signal()
+    0
+}
+
+@c_fn("cb_time", signal_safe: true)
+pub fn time() -> u64 needs { hw.Hw } { now() }
+
+@c_fn("cb_nop", signal_safe: true)
+pub fn nop() -> u32 { 0 }
+
+@c_fn("cb_zero", signal_safe: true)
+pub fn zero() -> u32 { 0 }
+
+@c_fn("cb_fatal", signal_safe: true)
+pub fn fatal() -> u32 needs { hw.Hw } {
+    restart()
+    0
+}

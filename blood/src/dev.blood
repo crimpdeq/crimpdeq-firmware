@@ -1,0 +1,460 @@
+/// Device state, the Progressor control protocol, and the rules that decide when to deep-sleep.
+///
+/// This module touches no hardware: the time comes in as a parameter, and the main loop acts on the
+/// state. See the Tindeq API (https://tindeq.com/progressor_api/) for the standard op codes; the ones
+/// from 0x72 on are Crimpdeq extensions.
+namespace dev
+
+// Op codes.
+pub const TARE: u8 = 0x64
+pub const START: u8 = 0x65
+pub const STOP: u8 = 0x66
+pub const ADD_POINT: u8 = 0x69
+pub const APP_VERSION: u8 = 0x6B
+pub const SHUTDOWN: u8 = 0x6E
+pub const BATTERY_VOLTAGE: u8 = 0x6F
+pub const PROGRESSOR_ID: u8 = 0x70
+pub const GET_CALIBRATION: u8 = 0x72
+pub const DEFAULT_CALIBRATION: u8 = 0x74
+pub const SET_SAMPLE_RATE: u8 = 0x75
+pub const GET_SAMPLE_RATE: u8 = 0x76
+pub const BATTERY_STATUS: u8 = 0x77
+pub const REMOVE_POINT: u8 = 0x78
+pub const GET_DETAILS: u8 = 0x79
+pub const SET_MODEL: u8 = 0x7A
+pub const SET_ZERO: u8 = 0x7B
+
+// Response codes.
+pub const R_INFO: u8 = 0x00
+pub const R_WEIGHT: u8 = 0x01
+pub const R_LOW_POWER: u8 = 0x04
+pub const R_FACTOR: u8 = 0x05
+pub const R_POINT: u8 = 0x06
+pub const R_SAMPLE_RATE: u8 = 0x07
+pub const R_BATTERY_STATUS: u8 = 0x08
+pub const R_POINT_REMOVED: u8 = 0x09
+
+// Sleep states: `REQUESTED` waits for the link, the load cell, the LED and the flash; then `READY`.
+pub const AWAKE: u8 = 0
+pub const REQUESTED: u8 = 1
+pub const READY: u8 = 2
+
+// Sleep reasons. Activity cancels an idle sleep, not a low battery sleep.
+pub const IDLE: u8 = 0
+pub const LOW_BATTERY: u8 = 1
+
+pub const LOW_BATTERY_LED_MV: u32 = 3500
+pub const LOW_BATTERY_SLEEP_MV: u32 = 3300
+
+const IDLE_DISCONNECTED_US: u64 = 240_000_000
+const IDLE_CONNECTED_US: u64 = 600_000_000
+
+const COMMANDS: u32 = 4
+const RESPONSES: u32 = 16
+
+// Pending replies of a load cell command, in the order they are sent.
+const G_FACTOR: u8 = 1
+const G_POINTS: u8 = 2
+const G_REMOVED: u8 = 4
+const G_DETAILS: u8 = 8
+
+/// ADS1220 data rates in samples per second.
+pub const RATES: [u16; 7] = [20, 45, 90, 175, 330, 600, 1000]
+pub const DEFAULT_RATE: u32 = 3
+
+/// A command for the load cell. `arg` is the known load (f32 bits), the point index or the model.
+@repr(C) @derive(Copy)
+pub struct Cmd { op: u8, arg: u32 }
+
+@repr(C)
+pub struct Dev {
+    record: cal.Record
+    rate: u32
+    /// Settings that differ from the flash.
+    rate_dirty: bool
+    record_dirty: bool
+
+    cmds: [Cmd; 4]
+    cmd_head: u32
+    cmd_len: u32
+
+    /// Control responses with their header, sent before or between the measurements.
+    out: [wire.Payload; 16]
+    out_head: u32
+    out_len: u32
+
+    /// Replies of the last load cell command that wait for space in `out`.
+    gen: u8
+    gen_index: u32
+    removed: u8
+
+    last_op: u8
+    last: cal.Outcome
+    tare: i32
+    shift: f32
+    /// `kg(tare - shift)`, cached for nonlinear curves.
+    tare_kg: f32
+
+    measuring: bool
+    /// Start of the timestamps, in µs. `epoch` changes on every start command.
+    start_us: u32
+    epoch: u32
+
+    battery_mv: u32
+    battery_known: bool
+    soc: u8
+    charging: bool
+    gauge_check: bool
+
+    connected: bool
+    active_us: u64
+    sleep: u8
+    reason: u8
+    cell_ready: bool
+    led_ready: bool
+}
+
+pub fn Dev.init(mut s: Dev, now: u64) {
+    s.record = cal.Record.new()
+    s.rate = DEFAULT_RATE
+    s.battery_mv = 4300
+    s.disconnected(now)
+}
+
+/// Index of a supported rate, or 7.
+pub fn rate_index(sps: u32) -> u32 {
+    for i in 0u32..7 { if RATES[i].to_u32() == sps { return i } }
+    7
+}
+
+pub fn Dev.sps(s: Dev) -> u32 { RATES[s.rate].to_u32() }
+
+/// Samples that the current rate gives in `ms`, at least 1.
+pub fn Dev.samples_in(s: Dev, ms: u32) -> u32 {
+    let n = s.sps() * ms / 1000
+    if n == 0 { 1 } else { n }
+}
+
+/// Samples per notification: 50 ms of data, at most 30 samples.
+pub fn Dev.batch(s: Dev) -> u32 {
+    let n = s.samples_in(50)
+    if n > 30 { 30 } else { n }
+}
+
+/// Samples that fit a notification at an ATT MTU.
+pub fn samples_per_packet(mtu: u32) -> u32 {
+    if mtu < 21 { return 1 }
+    let n = (mtu - 5) / 8
+    if n > 30 { 30 } else { n }
+}
+
+// --- Activity and sleep ---
+
+pub fn Dev.activity(mut s: Dev, now: u64) {
+    if s.sleep != AWAKE && s.reason == IDLE { s.wake() }
+    s.active_us = now
+}
+
+priv fn Dev.wake(mut s: Dev) {
+    s.sleep = AWAKE
+    s.cell_ready = false
+    s.led_ready = false
+}
+
+pub fn Dev.connected_now(mut s: Dev, now: u64) {
+    s.connected = true
+    s.out_len = 0
+    s.activity(now)
+    // A link that comes up while a low battery sleep is ready must close before the sleep.
+    if s.sleep == READY { s.sleep = REQUESTED }
+}
+
+pub fn Dev.disconnected(mut s: Dev, now: u64) {
+    s.cmd_len = 0
+    s.out_len = 0
+    s.gen = 0
+    s.connected = false
+    s.measuring = false
+    // Restart the idle timeout without cancelling a sleep request, which closes the link itself.
+    s.active_us = now
+    s.settle()
+}
+
+pub fn Dev.request_sleep(mut s: Dev, reason: u8) {
+    if s.sleep != AWAKE { return }
+    s.cmd_len = 0
+    s.measuring = false
+    s.cell_ready = false
+    s.led_ready = false
+    s.sleep = REQUESTED
+    s.reason = reason
+}
+
+/// Enters `READY` once nothing holds the requested sleep back.
+pub fn Dev.settle(mut s: Dev) {
+    if s.sleep == REQUESTED && s.cell_ready && s.led_ready && !s.connected && !s.gauge_check && !s.rate_dirty && !s.record_dirty {
+        s.sleep = READY
+    }
+}
+
+/// When the idle sleep is due, or 0 while measuring or already going to sleep.
+pub fn Dev.idle_deadline(s: Dev) -> u64 {
+    if config.MOCK || s.measuring || s.sleep != AWAKE { return 0 }
+    s.active_us + (if s.connected { IDLE_CONNECTED_US } else { IDLE_DISCONNECTED_US })
+}
+
+// --- Responses ---
+
+priv fn message(code: u8) -> wire.Payload {
+    let p = wire.Payload.new()
+    p.put(code)
+    p.put(0)
+    p
+}
+
+/// Queues a response, or drops it when the queue is full.
+priv fn Dev.respond(mut s: Dev, p: wire.Payload) {
+    if s.out_len == RESPONSES { return }
+    let i = (s.out_head + s.out_len) % RESPONSES
+    s.out[i] = p
+    s.out[i].b[1] = (p.len - 2).to_u8()
+    s.out_len += 1
+}
+
+pub fn Dev.drop_response(mut s: Dev) {
+    s.out_head = (s.out_head + 1) % RESPONSES
+    s.out_len -= 1
+}
+
+pub fn Dev.low_power_warning(mut s: Dev) { s.respond(message(R_LOW_POWER)) }
+
+priv fn Dev.reply_rate(mut s: Dev) {
+    let p = message(R_SAMPLE_RATE)
+    let sps = s.sps()
+    p.put(sps.to_u8())
+    p.put((sps >> 8).to_u8())
+    s.respond(p)
+}
+
+priv fn Dev.reply_removed(mut s: Dev, removed: u8) {
+    let p = message(R_POINT_REMOVED)
+    p.put(removed)
+    s.respond(p)
+}
+
+/// Moves pending load cell replies to the response queue while it has space.
+pub fn Dev.pump_replies(mut s: Dev) {
+    if !s.connected { s.gen = 0 }
+    while s.gen != 0 && s.out_len < RESPONSES {
+        if s.gen & G_FACTOR != 0 {
+            let p = message(R_FACTOR)
+            p.put_f32(s.record.curve.legacy_factor())
+            s.respond(p)
+            s.gen ^= G_FACTOR
+        } else if s.gen & G_POINTS != 0 {
+            if s.gen_index < s.record.count {
+                let p = message(R_POINT)
+                p.put_f32(s.record.points[s.gen_index].raw)
+                p.put_f32(s.record.points[s.gen_index].kg)
+                s.respond(p)
+                s.gen_index += 1
+            } else {
+                s.gen ^= G_POINTS
+            }
+        } else if s.gen & G_REMOVED != 0 {
+            s.reply_removed(s.removed)
+            s.gen ^= G_REMOVED
+        } else {
+            let cx = wire.Context { tare: s.tare, shift: s.shift, op: s.last_op, outcome: s.last }
+            let d = wire.detail(s.record, cx, s.gen_index)
+            let p = message(wire.RESPONSE_CODE)
+            for i in 0u32..d.len { p.put(d.b[i]) }
+            s.respond(p)
+            s.gen_index += 1
+            if s.gen_index == wire.count(s.record) { s.gen = 0 }
+        }
+    }
+}
+
+priv fn Dev.send(mut s: Dev, what: u8) {
+    s.gen = what
+    s.gen_index = 0
+}
+
+// --- Control point ---
+
+priv fn hex(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else if c >= 'A' { c - 'A' + 10 } else { c - '0' } }
+
+/// Queues a load cell command. Returns false when the queue is full.
+priv fn Dev.queue(mut s: Dev, op: u8, arg: u32) -> bool {
+    if s.cmd_len == COMMANDS { return false }
+    s.cmds[(s.cmd_head + s.cmd_len) % COMMANDS] = Cmd { op: op, arg: arg }
+    s.cmd_len += 1
+    true
+}
+
+pub fn Dev.next_command(mut s: Dev) -> Cmd {
+    let c = s.cmds[s.cmd_head]
+    s.cmd_head = (s.cmd_head + 1) % COMMANDS
+    s.cmd_len -= 1
+    c
+}
+
+/// Runs a control point write of `n` bytes. Returns true when the link must close.
+pub fn Dev.control(mut s: Dev, d: [u8; 12], n: u32, now: u64) -> bool {
+    let op: u8 = if n == 0 { 0 } else { d[0] }
+    // Polling the state does not keep the device awake.
+    if op != BATTERY_VOLTAGE && op != BATTERY_STATUS && op != GET_SAMPLE_RATE { s.activity(now) }
+
+    if op == START {
+        s.start_us = now.to_u32()
+        s.epoch += 1
+        s.measuring = true
+    } else if op == STOP {
+        s.measuring = false
+    } else if op == TARE || op == GET_CALIBRATION || op == DEFAULT_CALIBRATION || op == GET_DETAILS || op == SET_ZERO {
+        let _q = s.queue(op, 0)
+    } else if op == ADD_POINT {
+        if n < 5 { return false }
+        let bits = d[1].to_u32() | d[2].to_u32() << 8 | d[3].to_u32() << 16 | d[4].to_u32() << 24
+        let kg = std.f32.from_bits(bits)
+        if kg.is_finite() && kg >= 0.0 { let _q = s.queue(op, bits) }
+    } else if op == SET_MODEL {
+        // A missing code is an unsupported model, which the details report.
+        let _q = s.queue(op, if n > 1 { d[1].to_u32() } else { 0xFF })
+    } else if op == REMOVE_POINT {
+        // The client waits for an answer to every removal.
+        if n < 2 || !s.queue(op, d[1].to_u32()) { s.reply_removed(0) }
+    } else if op == APP_VERSION {
+        let p = message(R_INFO)
+        for i in 0u64..config.DEVICE_VERSION_NUMBER.len() { p.put(config.DEVICE_VERSION_NUMBER.byte(i)) }
+        s.respond(p)
+    } else if op == PROGRESSOR_ID {
+        let p = message(R_INFO)
+        for i in 0u64..6 {
+            let at = 10 - 2 * i
+            p.put(hex(config.DEVICE_ID.byte(at)) << 4 | hex(config.DEVICE_ID.byte(at + 1)))
+        }
+        s.respond(p)
+    } else if op == BATTERY_VOLTAGE {
+        let p = message(R_INFO)
+        p.put_u32(s.battery_mv)
+        s.respond(p)
+    } else if op == BATTERY_STATUS {
+        if !s.battery_known { return false }
+        let p = message(R_BATTERY_STATUS)
+        p.put(s.soc)
+        p.put(if s.charging { 1 } else { 0 })
+        s.respond(p)
+    } else if op == SET_SAMPLE_RATE {
+        if n < 3 { return false }
+        let i = rate_index(d[1].to_u32() | d[2].to_u32() << 8)
+        if i < 7 && i != s.rate {
+            s.rate = i
+            s.rate_dirty = true
+        }
+        s.reply_rate()
+    } else if op == GET_SAMPLE_RATE {
+        s.reply_rate()
+    }
+    op == SHUTDOWN
+}
+
+// --- Load cell commands ---
+
+/// Whether a command needs samples; it then ends in `sampled`, else in `run`.
+pub fn samples_cell(op: u8) -> bool { op == TARE || op == ADD_POINT || op == SET_ZERO }
+
+pub fn Dev.points_full(s: Dev) -> bool { s.record.count == cal.MAX_POINTS }
+
+pub fn Dev.set_tare(mut s: Dev, tare: i32) {
+    s.tare = tare
+    s.cache_tare()
+}
+
+pub fn Dev.cache_tare(mut s: Dev) {
+    s.tare_kg = if s.record.curve.model == cal.LINEAR { 0.0 } else { s.record.curve.kg(s.tare.to_f32() - s.shift) }
+}
+
+/// Load in kg of a raw code, on top of the tare.
+pub fn Dev.weight(s: Dev, raw: i32) -> f32 { s.record.curve.net_kg(raw, s.tare, s.shift, s.tare_kg) }
+
+priv fn same_curve(a: cal.Curve, b: cal.Curve) -> bool {
+    for i in 0u32..4 { if a.c[i] != b.c[i] { return false } }
+    a.model == b.model && a.fitted == b.fitted && a.reference == b.reference && a.scale == b.scale && a.x_min == b.x_min && a.x_max == b.x_max
+}
+
+pub fn same_record(a: cal.Record, b: cal.Record) -> bool {
+    if a.count != b.count || a.pending != b.pending || !same_curve(a.curve, b.curve) { return false }
+    for i in 0..a.count { if a.points[i].raw != b.points[i].raw || a.points[i].kg != b.points[i].kg { return false } }
+    true
+}
+
+/// Notes the outcome of a command that may have changed the record from `before`.
+priv fn Dev.apply(mut s: Dev, op: u8, before: cal.Record, outcome: cal.Outcome) {
+    s.last_op = op
+    s.last = outcome
+    if same_record(before, s.record) { return }
+    s.record_dirty = true
+    if !same_curve(before.curve, s.record.curve) {
+        s.shift = 0.0
+        s.cache_tare()
+    }
+}
+
+/// Runs a command that needs no samples.
+pub fn Dev.run(mut s: Dev, c: Cmd) {
+    let before = s.record
+    if c.op == GET_CALIBRATION {
+        s.send(G_FACTOR | G_POINTS)
+    } else if c.op == GET_DETAILS {
+        s.send(G_DETAILS)
+    } else if c.op == DEFAULT_CALIBRATION {
+        s.record = cal.Record.new()
+        s.apply(c.op, before, cal.Outcome { status: cal.APPLIED, error: cal.OK })
+        s.send(G_FACTOR)
+    } else if c.op == REMOVE_POINT {
+        let o = s.record.remove_point(c.arg)
+        let removed = o.status != cal.REJECTED
+        s.apply(c.op, before, o)
+        s.removed = if removed { 1 } else { 0 }
+        s.send(if removed { G_FACTOR | G_POINTS | G_REMOVED } else { G_REMOVED })
+    } else if c.op == SET_MODEL {
+        let o = s.record.select_model(c.arg.to_u8())
+        s.apply(c.op, before, o)
+        s.send(G_DETAILS)
+    }
+}
+
+/// Ends a command that needed samples. `raw` is their average, valid when `ok`.
+pub fn Dev.sampled(mut s: Dev, c: Cmd, ok: bool, raw: f32) {
+    let failed = cal.Outcome { status: cal.REJECTED, error: cal.SAMPLING_FAILED }
+    if c.op == TARE {
+        if ok { s.set_tare(raw.to_i32()) }
+    } else if c.op == ADD_POINT {
+        let before = s.record
+        let o = if s.points_full() {
+            cal.Outcome { status: cal.REJECTED, error: cal.POINT_LIMIT_REACHED }
+        } else if ok {
+            s.record.add_point(cal.Point { raw: raw, kg: std.f32.from_bits(c.arg) })
+        } else {
+            failed
+        }
+        let stored = o.status != cal.REJECTED
+        s.apply(c.op, before, o)
+        // A rejected point sends nothing, so linear-only clients read the calibration back.
+        if stored { s.send(G_FACTOR | G_POINTS) }
+    } else if c.op == SET_ZERO {
+        let o = failed
+        if ok {
+            // A rejected zero keeps the previous tare too.
+            let unloaded = raw.to_i32()
+            let e = s.record.curve.zero_shift(unloaded.to_f32(), mut s.shift)
+            o = cal.Outcome { status: if e == cal.OK { cal.APPLIED } else { cal.REJECTED }, error: e }
+            if e == cal.OK { s.set_tare(unloaded) }
+        }
+        s.last_op = c.op
+        s.last = o
+        s.send(G_DETAILS)
+    }
+}

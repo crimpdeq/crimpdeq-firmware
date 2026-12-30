@@ -1,0 +1,349 @@
+/// The load cell: the ADS1220 converter, the commands that sample it, and the ring of measured samples.
+///
+/// An interrupt reads each conversion and queues its raw code, so the main loop may take its time. The
+/// mock build simulates pulls instead, in `mock`.
+namespace cell
+
+const CS: u32 = 3
+const DATA_READY: u32 = 0
+
+// ADS1220 commands.
+const POWER_DOWN: u32 = 0x02
+const RESET: u32 = 0x06
+const START: u32 = 0x08
+/// Read and write all four registers.
+const READ_REGISTERS: u32 = 0x23
+const WRITE_REGISTERS: u32 = 0x43
+
+/// Registers, first one lowest: AIN0-AIN1 with gain 128; continuous conversion; external reference and
+/// low-side switch. The data rate goes in bits 13 to 15.
+const CONFIG: u32 = 0x0E | 0x04 << 8 | 0x48 << 16
+
+/// Clocks of a conversion at each rate, while converting continuously. The first one takes up to 98 more.
+const CONVERSION: [u32; 7] = [204768, 91120, 46128, 23664, 12464, 6896, 4144]
+
+/// Calibration points are averaged at 90 SPS, which has less noise per conversion.
+const CALIBRATION_RATE: u32 = 2
+const CALIBRATION_SAMPLES: u32 = 112
+const TARE_MS: u32 = 200
+
+const RETRY_US: u64 = 250_000
+
+/// Samples kept while the link is slow, and how many go at once when it stays slow.
+const CAPACITY: u32 = 2400
+const DROP: u32 = 30
+
+/// Measured samples, as they are sent: load in kg (f32), then time in µs. Only whole batches are sent, so
+/// `committed` counts the samples that are ready.
+@repr(C)
+pub struct Ring { kg: [f32; 2400], time: [u32; 2400], head: u32, len: u32, committed: u32 }
+
+pub fn Ring.clear(mut r: Ring) {
+    r.len = 0
+    r.committed = 0
+}
+
+/// Drops the oldest samples.
+pub fn Ring.drop(mut r: Ring, n: u32) {
+    r.head = (r.head + n) % CAPACITY
+    r.len -= n
+    r.committed = if r.committed > n { r.committed - n } else { 0 }
+}
+
+/// Makes the last incomplete batch ready too.
+pub fn Ring.commit(mut r: Ring) { r.committed = r.len }
+
+pub fn Ring.push(mut r: Ring, kg: f32, time: u32, batch: u32) {
+    if r.len == CAPACITY { r.drop(DROP) }
+    let i = (r.head + r.len) % CAPACITY
+    r.kg[i] = kg
+    r.time[i] = time
+    r.len += 1
+    if r.len - r.committed >= batch { r.commit() }
+}
+
+@repr(C)
+pub struct Cell {
+    /// The converter answered, and the first tare was tried.
+    ready: bool
+    /// It converts. Light sleep would stop that.
+    on: bool
+    rate: u32
+    retry: u64
+
+    /// The command that samples now, with the sum of its samples.
+    sampling: bool
+    cmd: dev.Cmd
+    want: u32
+    got: u32
+    sum: i64
+    /// When a conversion is overdue.
+    limit: u64
+
+    streaming: bool
+    epoch: u32
+    ring: Ring
+
+    /// Mock: start of the pulls, and the next conversion.
+    woke: u64
+    next: u64
+}
+
+// --- Converter ---
+
+/// Configures SPI2 for 2 MHz in mode 1, and the pins.
+pub fn init(mut c: Cell) needs { hw.Hw } {
+    c.rate = dev.DEFAULT_RATE
+    // The mock build also keeps an ADS1220 deselected.
+    hw.pin_write(CS, 1)
+    hw.pin_output(CS, 128, false)
+    if config.MOCK { return }
+    c.on = true
+    hw.set(hw.SYSTEM + 0x10, 1 << 6)
+    hw.set(hw.SYSTEM + 0x18, 1 << 6)
+    hw.clear(hw.SYSTEM + 0x18, 1 << 6)
+    hw.Hw.w32(hw.SPI2 + 0xE8, 7)
+    hw.Hw.w32(hw.SPI2 + 0xE0, 0)
+    hw.Hw.w32(hw.SPI2 + 0x08, 0)
+    hw.Hw.w32(hw.SPI2 + 0x0C, 39 << 12 | 19 << 6 | 39)
+    // Full duplex: data in and out together, changing on the leading edge.
+    hw.Hw.w32(hw.SPI2 + 0x10, 1 << 28 | 1 << 27 | 1 << 9 | 1)
+    hw.Hw.w32(hw.SPI2 + 0x20, 0x3F)
+    hw.pin_output(5, 63, false)
+    hw.pin_output(4, 65, false)
+    hw.pin_input(1, 0)
+    hw.Hw.w32(hw.GPIO + 0x154 + 4 * 64, 1 << 6 | 1)
+    // The data ready signal interrupts on its falling edge.
+    hw.pin_input(DATA_READY, 0)
+    hw.Hw.w32(hw.GPIO + 0x74, 2 << 7 | 1 << 13)
+}
+
+/// Exchanges up to 8 bytes, lowest first. The data ready interrupt uses the bus too, so it must be off.
+fn exchange(low: u32, high: u32, n: u32) -> u64 needs { hw.Hw } {
+    hw.Hw.w32(hw.GPIO + 0xC, 1 << CS)
+    hw.Hw.w32(hw.SPI2 + 0x98, low)
+    hw.Hw.w32(hw.SPI2 + 0x9C, high)
+    hw.Hw.w32(hw.SPI2 + 0x1C, 8 * n - 1)
+    hw.Hw.w32(hw.SPI2 + 0x30, 3 << 29)
+    hw.Hw.w32(hw.SPI2 + 0x30, 0)
+    hw.Hw.w32(hw.SPI2, 1 << 23)
+    while hw.Hw.r32(hw.SPI2) & 1 << 23 != 0 {}
+    hw.Hw.w32(hw.SPI2, 1 << 24)
+    while hw.Hw.r32(hw.SPI2) & 1 << 24 != 0 {}
+    hw.Hw.w32(hw.GPIO + 0x8, 1 << CS)
+    hw.Hw.r32(hw.SPI2 + 0x98).to_u64() | hw.Hw.r32(hw.SPI2 + 0x9C).to_u64() << 32
+}
+
+fn command(low: u32, high: u32, n: u32) -> u64 needs { hw.Hw } {
+    let irq = hw.Hw.irq_off()
+    let r = exchange(low, high, n)
+    hw.Hw.irq_restore(irq)
+    r
+}
+
+/// Handles the data ready interrupt: reads the conversion, and queues it unless it is stale.
+pub fn data_ready() needs { hw.Hw } {
+    hw.Hw.w32(hw.GPIO + 0x4C, 1 << DATA_READY)
+    let t = kernel.now()
+    if t < kernel.get64(kernel.RAW_FROM) { return }
+    let v = exchange(0, 0, 3).to_u32()
+    let code = (v & 0xFF) << 24 | (v & 0xFF00) << 8 | (v >> 8 & 0xFF00)
+    let head = kernel.get(kernel.RAW_HEAD)
+    if head.wrapping_sub(kernel.get(kernel.RAW_TAIL)) == kernel.RAW_SIZE { return }
+    let at = kernel.RAW + head % kernel.RAW_SIZE * 8
+    kernel.put(at, code)
+    kernel.put(at + 4, t.to_u32())
+    kernel.put(kernel.RAW_HEAD, head.wrapping_add(1))
+    kernel.signal()
+}
+
+/// µs of a number of converter clocks (4.096 MHz), with a margin for the 2 % tolerance.
+fn clocks_us(clocks: u32) -> u64 { ((clocks * 1020 + 4095) / 4096).to_u64() }
+
+/// Sets the data rate, and checks that the converter has the settings.
+fn configure(mut c: Cell, rate: u32) -> bool needs { hw.Hw } {
+    if !config.MOCK {
+        let r = CONFIG | rate << 13
+        let _w = command(WRITE_REGISTERS | r << 8, r >> 24, 5)
+        if (command(READ_REGISTERS, 0, 5) >> 8).to_u32() != r { return false }
+    }
+    c.rate = rate
+    if c.on { start(mut c) }
+    true
+}
+
+/// Starts conversions. Until the first one ends, the data ready signal can still flag an older one.
+fn start(mut c: Cell) needs { hw.Hw } {
+    c.on = true
+    let now = kernel.now()
+    if config.MOCK {
+        if c.next < now { c.next = now }
+        return
+    }
+    let first = now + 50 + clocks_us(210 + CONVERSION[c.rate] + 98)
+    let irq = hw.Hw.irq_off()
+    let _r = exchange(START, 0, 1)
+    kernel.put64(kernel.RAW_FROM, first)
+    kernel.put(kernel.RAW_TAIL, kernel.get(kernel.RAW_HEAD))
+    hw.Hw.irq_restore(irq)
+    c.limit = first + timeout(c.rate)
+}
+
+fn timeout(rate: u32) -> u64 { clocks_us(CONVERSION[rate]) + 8000 }
+
+fn wake(mut c: Cell, now: u64) needs { hw.Hw } {
+    c.woke = now
+    if !c.on { start(mut c) }
+}
+
+/// Stops the converter and the current through the load cell.
+fn power_down(mut c: Cell) needs { hw.Hw } {
+    if !c.on { return }
+    c.on = false
+    if !config.MOCK { let _r = command(POWER_DOWN, 0, 1) }
+}
+
+/// Takes the next raw sample. Returns false when there is none.
+fn next_raw(mut c: Cell, mut code: i32, mut time: u32, rate_sps: u32) -> bool needs { hw.Hw } {
+    if config.MOCK {
+        let now = kernel.now()
+        if !c.on || now < c.next { return false }
+        // Conversions that nobody read in time are skipped.
+        let period = (1_000_000 / rate_sps).to_u64()
+        let at = if c.next + period > now { c.next } else { now }
+        c.next = at + period
+        code = mock.code(at - c.woke)
+        time = at.to_u32()
+        return true
+    }
+    let tail = kernel.get(kernel.RAW_TAIL)
+    if tail == kernel.get(kernel.RAW_HEAD) { return false }
+    let at = kernel.RAW + tail % kernel.RAW_SIZE * 8
+    code = kernel.get(at).to_i32() >> 8
+    time = kernel.get(at + 4)
+    kernel.put(kernel.RAW_TAIL, tail.wrapping_add(1))
+    true
+}
+
+// --- Commands and measurement ---
+
+/// Starts to average samples for a command.
+fn sample(mut c: Cell, cmd: dev.Cmd, n: u32, now: u64) {
+    c.sampling = true
+    c.cmd = cmd
+    c.want = if config.MOCK { 1 } else { n }
+    c.got = 0
+    c.sum = 0
+    let limit = now + timeout(c.rate)
+    if c.limit < limit { c.limit = limit }
+}
+
+/// Ends the command that samples. The first tare after boot is not one of the client.
+fn finish(mut c: Cell, mut d: dev.Dev, ok: bool) {
+    c.sampling = false
+    let average: f32 = if ok { (c.sum.to_f64() / c.got.to_f64()).to_f32() } else { 0.0f32 }
+    if c.ready {
+        d.sampled(c.cmd, ok, average)
+    } else {
+        c.ready = true
+        if ok { d.set_tare(average.to_i32()) }
+    }
+}
+
+/// Runs the load cell until it waits for something. Returns when it has to run again.
+pub fn run(mut c: Cell, mut d: dev.Dev) -> u64 needs { hw.Hw } {
+    let code: i32 = 0
+    let time: u32 = 0
+    while next_raw(mut c, mut code, mut time, d.sps()) {
+        if c.sampling {
+            c.sum += code.to_i64()
+            c.got += 1
+            c.limit = kernel.now() + timeout(c.rate)
+            if c.got == c.want { finish(mut c, mut d, true) }
+        } else if c.streaming {
+            c.ring.push(d.weight(code), time.wrapping_sub(d.start_us), d.batch())
+        }
+    }
+    loop {
+        let now = kernel.now()
+        let mock_next = if config.MOCK && c.on { c.next } else { std.u64.MAX }
+        if d.sleep != dev.AWAKE {
+            if d.sleep == dev.REQUESTED && !d.cell_ready {
+                power_down(mut c)
+                c.ring.clear()
+                c.sampling = false
+                c.streaming = false
+                d.cell_ready = true
+                d.settle()
+            }
+            return std.u64.MAX
+        }
+        if c.sampling {
+            if config.MOCK { return mock_next }
+            if now < c.limit { return c.limit }
+            finish(mut c, mut d, false)
+            continue
+        }
+        if !c.ready || c.rate != d.rate {
+            if now < c.retry { return c.retry }
+            if !c.ready && !config.MOCK {
+                let _r = command(RESET, 0, 1)
+                hw.Hw.delay_us(100)
+                c.on = true
+            }
+            if !configure(mut c, d.rate) {
+                // A missing converter does not hold off the light sleep.
+                if !c.ready { power_down(mut c) }
+                c.retry = now + RETRY_US
+                return c.retry
+            }
+            if !c.ready {
+                c.on = true
+                sample(mut c, dev.Cmd { op: dev.TARE, arg: 0 }, d.samples_in(TARE_MS), now)
+            }
+            continue
+        }
+        if d.cmd_len != 0 {
+            // The samples up to here use the old tare and calibration.
+            c.ring.commit()
+            let cmd = d.next_command()
+            if !dev.samples_cell(cmd.op) {
+                d.run(cmd)
+            } else if cmd.op == dev.ADD_POINT && d.points_full() {
+                d.sampled(cmd, false, 0.0f32)
+            } else {
+                if !c.on { wake(mut c, now) }
+                if cmd.op != dev.ADD_POINT {
+                    sample(mut c, cmd, d.samples_in(TARE_MS), now)
+                } else if config.MOCK {
+                    // The code of the load that the client says is on the cell.
+                    d.sampled(cmd, true, mock.code_of(std.f32.from_bits(cmd.arg)))
+                } else {
+                    // The change of `rate` restores the rate after the command.
+                    let ok = configure(mut c, CALIBRATION_RATE)
+                    sample(mut c, cmd, CALIBRATION_SAMPLES, now)
+                    if !ok { finish(mut c, mut d, false) }
+                }
+            }
+            continue
+        }
+        if !d.measuring {
+            c.streaming = false
+            c.ring.commit()
+            power_down(mut c)
+            return std.u64.MAX
+        }
+        if !c.streaming || c.epoch != d.epoch {
+            // A new measurement: its time starts when the converter does.
+            c.ring.clear()
+            wake(mut c, now)
+            kernel.put(kernel.RAW_TAIL, kernel.get(kernel.RAW_HEAD))
+            d.start_us = kernel.now().to_u32()
+            if config.MOCK { c.next = kernel.now() }
+            c.epoch = d.epoch
+            c.streaming = true
+            continue
+        }
+        return mock_next
+    }
+}

@@ -1,0 +1,107 @@
+/// Settings in the flash: the sample rate in the `settings` partition, and the calibration log in `calib`.
+namespace flash
+
+const TABLE: u32 = 0x8000
+const ENTRIES: u32 = 95
+const SECTOR: u32 = 4096
+
+/// The sample rate record: magic, version, samples per second, checksum.
+const MAGIC: u32 = 0x4344_5352
+
+const ATTEMPTS: u8 = 3
+const RETRY_US: u64 = 1_000_000
+
+@repr(C)
+pub struct Flash {
+    /// Addresses of the partitions, or 0 when the partition table lacks them.
+    calib: u32
+    settings: u32
+    failures: u8
+    retry: u64
+    /// The flash is read and written through this buffer.
+    slot: persist.Slot
+}
+
+/// Reads bytes to the buffer.
+fn read(mut f: Flash, at: u32, n: u32) -> bool needs { hw.Hw } { hw.Hw.flash_read(at, mut f.slot, n) == 0 }
+
+fn find_partitions(mut f: Flash) needs { hw.Hw } {
+    for i in 0..ENTRIES {
+        if !read(mut f, TABLE + 32 * i, 32) || f.slot.w[0] & 0xFFFF != 0x50AA { return }
+        // The label, and room for a sector.
+        if f.slot.w[2] >= SECTOR {
+            if f.slot.w[3] == 0x696C_6163 && f.slot.w[4] == 0x62 { f.calib = f.slot.w[1] }
+            if f.slot.w[3] == 0x7474_6573 && f.slot.w[4] == 0x7367_6E69 && f.slot.w[5] == 0 { f.settings = f.slot.w[1] }
+        }
+    }
+}
+
+/// Reads the stored settings. Those that are missing or invalid keep their defaults.
+pub fn load(mut f: Flash, mut d: dev.Dev) needs { hw.Hw } {
+    find_partitions(mut f)
+    d.record = scan(mut f).record
+    d.cache_tare()
+    if f.settings != 0 && read(mut f, f.settings, 16) {
+        let sps = f.slot.w[2]
+        let i = dev.rate_index(sps)
+        if f.slot.w[0] == MAGIC && f.slot.w[1] == 1 && f.slot.w[3] == checksum(sps) && i < 7 { d.rate = i }
+    }
+}
+
+fn checksum(sps: u32) -> u32 { MAGIC ^ 1 ^ sps ^ 0xA5A5_5A5A }
+
+fn scan(mut f: Flash) -> persist.Scan needs { hw.Hw } {
+    let s = persist.Scan.new()
+    if f.calib == 0 { return s }
+    for i in 0..persist.SLOTS {
+        if !read(mut f, f.calib + i * persist.SLOT_SIZE, persist.SLOT_SIZE) { break }
+        s.visit(i, f.slot)
+    }
+    s
+}
+
+fn save_rate(mut f: Flash, sps: u32) -> bool needs { hw.Hw } {
+    if f.settings == 0 { return false }
+    f.slot.w[0] = MAGIC
+    f.slot.w[1] = 1
+    f.slot.w[2] = sps
+    f.slot.w[3] = checksum(sps)
+    hw.Hw.flash_erase(f.settings / SECTOR) == 0 && hw.Hw.flash_write(f.settings, mut f.slot, 16) == 0
+}
+
+/// Appends the calibration to its log, and reads it back.
+fn save_record(mut f: Flash, r: cal.Record) -> bool needs { hw.Hw } {
+    if f.calib == 0 { return false }
+    let s = scan(mut f)
+    let i = s.next_slot
+    if i == persist.SLOTS {
+        if hw.Hw.flash_erase(f.calib / SECTOR) != 0 { return false }
+        i = 0
+    }
+    let at = f.calib + i * persist.SLOT_SIZE
+    f.slot = persist.encode(r, s.sequence.wrapping_add(1))
+    if hw.Hw.flash_write(at, mut f.slot, persist.SLOT_SIZE) != 0 || !read(mut f, at, persist.SLOT_SIZE) { return false }
+    let written = cal.Record.new()
+    persist.decode(f.slot, mut written) && dev.same_record(written, r)
+}
+
+/// Stores changed settings while not measuring, as writes stall the radio. Returns when to run again.
+pub fn run(mut f: Flash, mut d: dev.Dev, now: u64) -> u64 needs { hw.Hw } {
+    if d.measuring || !(d.rate_dirty || d.record_dirty) { return std.u64.MAX }
+    if now < f.retry { return f.retry }
+    if d.rate_dirty && save_rate(mut f, d.sps()) { d.rate_dirty = false }
+    if d.record_dirty && save_record(mut f, d.record) { d.record_dirty = false }
+    if d.rate_dirty || d.record_dirty {
+        f.failures += 1
+        if f.failures < ATTEMPTS {
+            f.retry = now + RETRY_US
+            return f.retry
+        }
+        // A flash that keeps failing must not hold off the deep sleep.
+        d.rate_dirty = false
+        d.record_dirty = false
+    }
+    f.failures = 0
+    d.settle()
+    std.u64.MAX
+}

@@ -1,0 +1,44 @@
+/// Simulated load cell and battery, for boards without them, such as the ESP32-C3 Rust board.
+namespace mock
+
+/// Peak of each pull in kg, repeated in order.
+const PEAKS: [f32; 5] = [18.0, 30.0, 24.0, 12.0, 27.0]
+
+// Phases of a pull, in µs: rest, ramp up, hold while the fingers tire, release.
+const REST: u64 = 2_000_000
+const RISE: u64 = 3_500_000
+const HOLD: u64 = 7_500_000
+const PULL: u64 = 8_500_000
+
+/// Eases 0 to 1 into 0 to 1 with no slope at both ends.
+fn smooth(x: f32) -> f32 { x * x * (3.0 - 2.0 * x) }
+
+/// Load `us` after the load cell woke up, between 0 and 30 kg. The hold loses 10 % of the peak.
+pub fn load(us: u64) -> f32 {
+    let peak = PEAKS[us / PULL % 5]
+    let t = us % PULL
+    if t < REST { return 0.0 }
+    if t < RISE { return peak * smooth((t - REST).to_f32() / 1_500_000.0) }
+    if t < HOLD { return peak - peak * 0.1 * (t - RISE).to_f32() / 4_000_000.0 }
+    peak * 0.9 * (1.0 - smooth((t - HOLD).to_f32() / 1_000_000.0))
+}
+
+/// Code that the default calibration converts to `kg`.
+pub fn code_of(kg: f32) -> f32 { kg * 1000.0 / cal.DEFAULT_FACTOR }
+
+pub fn code(us: u64) -> i32 { code_of(load(us)).to_i32() }
+
+/// Next state of a battery that discharges by 1 % per reading down to 20 %, then charges to 100 %.
+pub fn battery(mut d: dev.Dev) {
+    if !d.battery_known { d.soc = 100 }
+    if d.charging {
+        d.soc += 1
+        d.charging = d.soc < 100
+    } else {
+        d.soc -= 1
+        d.charging = d.soc <= 20
+    }
+    d.battery_known = true
+    // From 3.6 V empty to 4.2 V full.
+    d.battery_mv = 3600 + 6 * d.soc.to_u32()
+}

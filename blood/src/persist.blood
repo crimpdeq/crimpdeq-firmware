@@ -1,0 +1,124 @@
+/// Flash record of the calibration, in the 4 KiB `calib` partition.
+///
+/// The sector is a log of 16 slots of 256 bytes. A write goes to the erased slot after the last written
+/// one, so a power cut leaves the previous record intact. A full log is erased first.
+///
+/// Slot: magic, version 3, sequence, payload length (`u32` each), payload, CRC-32 of the bytes before it.
+/// Payload: fitted, model, pending error, point count (`u8` each), 4 coefficients, reference, scale,
+/// x min, x max, then raw and kg of each point (`f32` each). Everything is little-endian.
+///
+/// Earlier firmware stored only a factor, in a 16-byte version 2 record at the start of the sector.
+namespace persist
+
+pub const SLOT_SIZE: u32 = 256
+pub const SLOTS: u32 = 16
+const MAGIC: u32 = 0x4344_5146
+const HEADER: u32 = 16
+const FIXED: u32 = 36
+
+/// A slot image, kept as words because the flash is read and written in words.
+@repr(C) @derive(Copy)
+pub struct Slot { w: [u32; 64] }
+
+/// What a pass over the slots found.
+@repr(C) @derive(Copy)
+pub struct Scan {
+    /// The newest valid record, or the factor of earlier firmware, or the default.
+    record: cal.Record
+    /// Sequence of the newest valid record.
+    sequence: u32
+    found: bool
+    /// The slot after the last one that is not erased. Corrupt slots are skipped, as NOR flash cannot
+    /// rewrite them without an erase.
+    next_slot: u32
+}
+
+pub fn Scan.new() -> Scan { Scan { record: cal.Record.new(), sequence: 0, found: false, next_slot: 0 } }
+
+/// Visits the slots in order.
+pub fn Scan.visit(mut s: Scan, index: u32, slot: Slot) {
+    let erased = true
+    for i in 0u32..64 { if slot.w[i] != 0xFFFF_FFFF { erased = false } }
+    if erased { return }
+    s.next_slot = index + 1
+    let r = cal.Record.new()
+    if decode(slot, mut r) {
+        if !s.found || slot.w[2] >= s.sequence {
+            s.record = r
+            s.sequence = slot.w[2]
+            s.found = true
+        }
+    } else if index == 0 {
+        let factor = std.f32.from_bits(slot.w[2])
+        let sum = MAGIC ^ 2 ^ slot.w[2] ^ 0xA5A5_5A5A
+        if slot.w[0] == MAGIC && slot.w[1] == 2 && slot.w[3] == sum && cal.is_valid_factor(factor) {
+            s.record.curve = cal.Curve.from_factor(factor)
+        }
+    }
+}
+
+/// Encodes a record, padded with erased bytes.
+pub fn encode(r: cal.Record, sequence: u32) -> Slot {
+    let s = Slot { w: [0xFFFF_FFFF; 64] }
+    s.w[0] = MAGIC
+    s.w[1] = 3
+    s.w[2] = sequence
+    s.w[3] = FIXED + 8 * r.count
+    let c = r.curve
+    s.w[4] = c.fitted.to_u32() | c.model.to_u32() << 8 | r.pending.to_u32() << 16 | r.count << 24
+    for i in 0u32..4 { s.w[5 + i] = c.c[i].to_bits() }
+    s.w[9] = c.reference.to_bits()
+    s.w[10] = c.scale.to_bits()
+    s.w[11] = c.x_min.to_bits()
+    s.w[12] = c.x_max.to_bits()
+    for i in 0..r.count {
+        s.w[13 + 2 * i] = r.points[i].raw.to_bits()
+        s.w[14 + 2 * i] = r.points[i].kg.to_bits()
+    }
+    let end = 13 + 2 * r.count
+    s.w[end] = crc32(s, end)
+    s
+}
+
+/// Decodes a slot. The fit is validated again, so a record that passes the CRC but was written by buggy
+/// firmware cannot apply an invalid curve. Returns false, and leaves `r` unspecified, for a bad slot.
+pub fn decode(s: Slot, mut r: cal.Record) -> bool {
+    if s.w[0] != MAGIC || s.w[1] != 3 { return false }
+    let count = s.w[4] >> 24
+    if count > cal.MAX_POINTS || s.w[3] != FIXED + 8 * count { return false }
+    let end = 13 + 2 * count
+    if s.w[end] != crc32(s, end) { return false }
+    for i in 5..end { if !std.f32.from_bits(s.w[i]).is_finite() { return false } }
+    let c = cal.Curve.from_factor(0.0)
+    c.fitted = s.w[4].to_u8()
+    c.model = (s.w[4] >> 8).to_u8()
+    r.pending = (s.w[4] >> 16).to_u8()
+    if c.model > cal.PIECEWISE || r.pending > cal.ZERO_OUT_OF_RANGE { return false }
+    for i in 0u32..4 { c.c[i] = std.f32.from_bits(s.w[5 + i]) }
+    if c.fitted == 0 {
+        if c.model != cal.LINEAR || !cal.is_valid_factor(c.c[0]) { return false }
+        c = cal.Curve.from_factor(c.c[0])
+    } else {
+        c.reference = std.f32.from_bits(s.w[9])
+        c.scale = std.f32.from_bits(s.w[10])
+        c.x_min = std.f32.from_bits(s.w[11])
+        c.x_max = std.f32.from_bits(s.w[12])
+        if c.fitted != 1 || c.validate() != cal.OK { return false }
+    }
+    r.curve = c
+    r.count = count
+    for i in 0..count {
+        r.points[i] = cal.Point { raw: std.f32.from_bits(s.w[13 + 2 * i]), kg: std.f32.from_bits(s.w[14 + 2 * i]) }
+    }
+    true
+}
+
+/// CRC-32 (IEEE 802.3) of the first `words` words, bitwise, as records are small and rarely written.
+pub fn crc32(s: Slot, words: u32) -> u32 {
+    let crc: u32 = 0xFFFF_FFFF
+    for i in 0..words {
+        crc ^= s.w[i]
+        for _b in 0u32..32 { crc = crc >> 1 ^ (if crc & 1 == 1 { 0xEDB8_8320 } else { 0 }) }
+    }
+    ~crc
+}

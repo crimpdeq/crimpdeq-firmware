@@ -1,0 +1,131 @@
+/// Setup of clocks and power, as esp-hal does it at boot, and deep sleep.
+///
+/// The bootloader leaves the 480 MHz PLL running and calibrated. Most of the setup is a table of
+/// register edits. The names in the comments are those of the ESP32-C3 reference manual.
+namespace chip
+
+/// The digital regulator, and the reference of the ULP block.
+pub const DIG_REG: u32 = 0x6D
+pub const ULP: u32 = 0x61
+/// The PLL.
+pub const PLL: u32 = 0x66
+
+/// Register, bits to clear, bits to set.
+const BOOT: [[u32; 3]; 37] = [
+    // Watchdogs: RTC (unlock, off), super watchdog (unlock, feeds itself), and those of both timer groups.
+    [hw.RTC + 0xA8, 0xFFFF_FFFFu32, 0x50D8_3AA1],
+    [hw.RTC + 0x90, 0xFFFF_FFFFu32, 0],
+    [hw.RTC + 0xB0, 0xFFFF_FFFFu32, 0x8F1D_312A],
+    [hw.RTC + 0xAC, 0, 1 << 31],
+    [hw.TIMG0 + 0x64, 0xFFFF_FFFFu32, 0x50D8_3AA1],
+    [hw.TIMG0 + 0x48, 0xFFFF_FFFFu32, 0],
+    [hw.TIMG1 + 0x64, 0xFFFF_FFFFu32, 0x50D8_3AA1],
+    [hw.TIMG1 + 0x48, 0xFFFF_FFFFu32, 0],
+    // Nothing stays powered by force: DIG_PWC, DIG_ISO, ANA_CONF, OPTIONS0, RTC_CNTL.
+    [hw.RTC + 0x88, 0x0057_5810, 0],
+    [hw.RTC + 0x8C, 0xBAC0_5000, 0],
+    [hw.RTC + 0x34, 1 << 26 | 1 << 24 | 1 << 18, 1 << 23],
+    [hw.RTC + 0x00, 0x2FC0, 0],
+    [hw.RTC + 0x80, 1 << 31 | 1 << 29 | 0xFF << 14, 1 << 28 | 0xFF << 14],
+    // Wake-up times: TIMER1, TIMER3 to TIMER6.
+    [hw.RTC + 0x1C, 0xFF << 24 | 0xFF << 6, 20 << 24 | 20 << 6],
+    [hw.RTC + 0x24, 0xFFFF_FFFFu32, 0x0201_0201],
+    [hw.RTC + 0x28, 0xFFFF_FFFFu32, 0x0201_0201],
+    [hw.RTC + 0x2C, 0xFF << 8, 2 << 8],
+    [hw.RTC + 0x30, 0xFFFF << 16, 0x0201 << 16],
+    // CLK_CONF: 17.5 MHz oscillator on, undivided, also for the retention DMA. It is the fast clock of the
+    // RTC, and the 136 kHz oscillator is the slow clock.
+    [hw.RTC + 0x70, 3 << 30 | 1 << 26 | 1 << 25 | 1 << 6 | 1 << 3 | 7 << 12 | 0xFF << 17, 1 << 29 | 172 << 17 | 1 << 10],
+    [hw.RTC + 0x70, 0, 1 << 3],
+    // SLOW_CLK_CONF: undivided 136 kHz oscillator.
+    [hw.RTC + 0x74, 1 << 22 | 0xFF << 23, 0],
+    [hw.RTC + 0x74, 0, 1 << 22],
+    [hw.RTC + 0x40, 0xFFFF_FFFFu32, 0],
+    // The caches and the flash controllers power down in sleep, and the front end memories too.
+    [hw.EXTMEM + 0xAC, 1, 0],
+    [hw.EXTMEM + 0x08, 1, 0],
+    [hw.SPI0 + 0xDC, 1, 0],
+    [hw.SPI1 + 0xDC, 1, 0],
+    [hw.APB_CTRL + 0x9C, 0x15, 0],
+    [hw.APB_CTRL + 0xAC, 0x3F, 0],
+    // The memories of the baseband and the radio front end too.
+    [0x6001_D054, 0xA, 0],
+    [0x6001_CCD4, 0x2A, 0],
+    [0x6000_6090, 1 << 5, 0],
+    [0x6000_50F0, 1 << 10, 0],
+    // 80 MHz from the PLL, which is plenty. The clock stops while the CPU waits for an interrupt.
+    [hw.SYSTEM + 0x0C, 1, 0],
+    [hw.SYSTEM + 0x08, 0xF, 1 << 2],
+    [hw.SYSTEM + 0x58, 0xFFF, 1 << 10],
+    [hw.APB_CTRL, 0x3FF, 0],
+]
+
+/// Peripheral clocks that nothing uses, or that a driver enables later: UART1, SPI2, I2C, UHCI, RMT, LEDC,
+/// timer group 1, TWAI, I2S and the converter in the first register, and the cryptography and DMA in the second. The
+/// clock of UART0 stays on: the boot ROM can hang after a reset without it.
+const UNUSED_0: u32 = 1 << 5 | 1 << 6 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 11 | 1 << 15 | 1 << 19 | 1 << 21 | 1 << 28
+const UNUSED_1: u32 = 0x7E
+
+pub fn init() needs { hw.Hw } {
+    for e in BOOT { hw.edit(e[0], e[1], e[2]) }
+    clock_changed(80_000_000, CPU_MHZ)
+    hw.clear(hw.SYSTEM + 0x10, UNUSED_0)
+    hw.clear(hw.SYSTEM + 0x14, UNUSED_1)
+    // The clock of the timer that calibrates.
+    hw.set(hw.SYSTEM + 0x10, 1 << 13)
+
+    // Power both regulators, at 1.25 V awake and at 1.1 V in light sleep.
+    hw.Hw.i2c_write(DIG_REG, 0, 13, 3, 2, 0)
+    hw.Hw.i2c_write(DIG_REG, 0, 5, 4, 0, 23)
+    hw.Hw.i2c_write(DIG_REG, 0, 4, 4, 0, 30)
+    hw.Hw.i2c_write(DIG_REG, 0, 6, 4, 0, 30)
+    hw.Hw.i2c_write(DIG_REG, 0, 7, 4, 0, 23)
+    hw.Hw.i2c_write(ULP, 0, 0, 2, 2, 1)
+    // Pads that deep sleep held.
+    hw.Hw.w32(hw.RTC + 0xD0, 0)
+    hw.Hw.delay_us(300)
+    calibrate_slow_clock()
+}
+
+/// CPU clock while the PLL runs.
+pub const CPU_MHZ: u32 = 80
+
+/// Sends a color to the LED, whose signal needs the CPU at 160 MHz.
+pub fn led(color: u32) needs { hw.Hw } {
+    hw.set(hw.SYSTEM + 0x08, 1)
+    hw.Hw.led(color)
+    hw.clear(hw.SYSTEM + 0x08, 1)
+}
+
+/// Tells the ROM and the radio library the new bus and CPU clocks.
+pub fn clock_changed(apb_hz: u32, cpu_mhz: u32) needs { hw.Hw } {
+    let v = apb_hz >> 12 & 0xFFFF
+    hw.Hw.w32(hw.RTC + 0xBC, v << 16 | v)
+    hw.Hw.set_ticks_per_us(cpu_mhz)
+}
+
+/// Measures the period of the slow clock against the 40 MHz crystal over 1024 cycles.
+fn calibrate_slow_clock() needs { hw.Hw } {
+    let cycles: u32 = 1024
+    let conf = hw.TIMG0 + 0x68
+    hw.edit(conf, 1 << 31 | 1 << 12 | 3 << 13 | 0x7FFF << 16, cycles << 16)
+    // Gives up after 25 ms.
+    hw.Hw.w32(hw.TIMG0 + 0x80, 1_000_000 << 7)
+    hw.set(conf, 1 << 31)
+    let period: u32 = 0
+    loop {
+        if hw.Hw.r32(conf) & 1 << 15 != 0 {
+            period = ((hw.Hw.r32(hw.TIMG0 + 0x6C) >> 7).to_u64() * (1u64 << 19) / (cycles * 40).to_u64()).to_u32()
+            break
+        }
+        if hw.Hw.r32(hw.TIMG0 + 0x80) & 1 != 0 { break }
+    }
+    hw.clear(conf, 1 << 31)
+    // The nominal 136 kHz when the measurement failed.
+    if period == 0 { period = 3_855_058 }
+    kernel.put(kernel.SLOW_PERIOD, period)
+    hw.Hw.w32(hw.RTC + 0x54, period)
+}
+
+/// Frame number of the USB host, which changes every millisecond while one is connected.
+pub fn usb_frame() -> u32 needs { hw.Hw } { hw.Hw.r32(hw.USB + 0x24) & 0x7FF }

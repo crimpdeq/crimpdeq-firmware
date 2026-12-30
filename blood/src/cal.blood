@@ -1,0 +1,498 @@
+/// Calibration models of the load cell: fitting, evaluation and the edit rules of the stored points.
+///
+/// `raw` is an ADS1220 code before the tare. Loads are in kg, and the linear factor is in g per count.
+/// Nonlinear models are evaluated at `x = (raw - reference) / scale`. `reference` is the average
+/// zero-load code, or the average of all codes when no point has zero load. `scale` is the raw span of
+/// the points with the sign of the wiring, so `x` grows with the load and spans at most 1.
+namespace cal
+
+pub const MAX_POINTS: u32 = 20
+pub const DEFAULT_FACTOR: f32 = 0.109
+
+pub const LINEAR: u8 = 0
+pub const QUADRATIC: u8 = 1
+pub const PIECEWISE: u8 = 2
+
+// Error codes, as sent over BLE and stored in flash. 0 is success.
+pub const OK: u8 = 0
+pub const NOT_ENOUGH_POINTS: u8 = 1
+pub const NOT_ENOUGH_LOAD_LEVELS: u8 = 2
+pub const NO_MID_RANGE_LEVEL: u8 = 3
+pub const INSUFFICIENT_SEGMENT_SUPPORT: u8 = 4
+pub const NO_BREAKPOINT: u8 = 5
+pub const IMPLAUSIBLE_SENSITIVITY: u8 = 6
+pub const EXCESSIVE_NONLINEARITY: u8 = 7
+pub const NOT_MONOTONIC: u8 = 8
+pub const NON_FINITE: u8 = 9
+pub const DEGENERATE: u8 = 10
+pub const UNSUPPORTED_MODEL: u8 = 11
+pub const POINT_LIMIT_REACHED: u8 = 12
+pub const INVALID_INDEX: u8 = 13
+pub const SAMPLING_FAILED: u8 = 14
+pub const ZERO_OUT_OF_RANGE: u8 = 15
+
+// Dispositions of a calibration command, as sent over BLE.
+pub const APPLIED: u8 = 0
+pub const PENDING: u8 = 1
+pub const REJECTED: u8 = 2
+
+/// A raw code and the known load that produced it.
+@repr(C) @derive(Copy)
+pub struct Point { raw: f32, kg: f32 }
+
+/// A calibration curve. `c` holds the coefficients in the order of the BLE payload:
+/// linear `[factor, offset]`, quadratic `[a, b, c]`, piecewise `[c, m1, m2, breakpoint]`.
+/// `fitted` is 0 for a bare factor, which has no reference or calibrated range.
+@repr(C) @derive(Copy)
+pub struct Curve {
+    c: [f32; 4]
+    reference: f32
+    scale: f32
+    x_min: f32
+    x_max: f32
+    fitted: u8
+    model: u8
+}
+
+/// The calibration in use, the points that edit it, and why it is not their fit (0 when it is).
+@repr(C) @derive(Copy)
+pub struct Record {
+    curve: Curve
+    points: [Point; 20]
+    count: u32
+    pending: u8
+}
+
+@repr(C) @derive(Copy)
+pub struct Outcome { status: u8, error: u8 }
+
+pub fn Curve.from_factor(factor: f32) -> Curve {
+    Curve { c: [factor, 0.0, 0.0, 0.0], reference: 0.0, scale: 0.0, x_min: 0.0, x_max: 0.0, fitted: 0, model: LINEAR }
+}
+
+pub fn Record.new() -> Record {
+    Record { curve: Curve.from_factor(DEFAULT_FACTOR), points: [Point { raw: 0.0, kg: 0.0 }; 20], count: 0, pending: OK }
+}
+
+/// Whether a factor of either sign is within 10 times of the default, in either direction.
+pub fn is_valid_factor(factor: f32) -> bool {
+    let f = factor.abs()
+    f >= DEFAULT_FACTOR / 10.0 && f <= DEFAULT_FACTOR * 10.0
+}
+
+/// Factor for clients of the linear-only protocol. NaN for a nonlinear curve.
+pub fn Curve.legacy_factor(s: Curve) -> f32 {
+    if s.model == LINEAR { s.c[0] } else { std.f32.NAN }
+}
+
+pub fn Curve.kg_at(s: Curve, x: f32) -> f32 {
+    if s.model == LINEAR { return s.c[1] + s.c[0] * s.scale * x / 1000.0 }
+    if s.model == QUADRATIC {
+        // Past the calibrated range the curve goes on straight with its boundary slope.
+        let end = clamp(x, s.x_min, s.x_max)
+        return (s.c[0] * end + s.c[1]) * end + s.c[2] + (2.0 * s.c[0] * end + s.c[1]) * (x - end)
+    }
+    let over = x - s.c[3]
+    let line = s.c[0] + s.c[1] * x
+    if over > 0.0 { line + (s.c[2] - s.c[1]) * over } else { line }
+}
+
+/// Absolute load in kg at a raw code, with no tare.
+pub fn Curve.kg(s: Curve, raw: f32) -> f32 {
+    if s.model == LINEAR { return s.c[1] + (raw - s.reference) * s.c[0] / 1000.0 }
+    s.kg_at((raw - s.reference) / s.scale)
+}
+
+/// Load on top of the load at the tare. A nonlinear curve is evaluated at both codes, so its slopes
+/// stay at the loads where they were calibrated. `tare_kg` is `kg(tare - shift)`, which the caller caches.
+pub fn Curve.net_kg(s: Curve, raw: i32, tare: i32, shift: f32, tare_kg: f32) -> f32 {
+    if s.model == LINEAR { return (raw - tare).to_f32() * s.c[0] / 1000.0 }
+    s.kg(raw.to_f32() - shift) - tare_kg
+}
+
+priv fn Curve.slope_at(s: Curve, x: f32) -> f32 {
+    if s.model == LINEAR { return s.c[0] * s.scale / 1000.0 }
+    if s.model == QUADRATIC { return 2.0 * s.c[0] * clamp(x, s.x_min, s.x_max) + s.c[1] }
+    if x < s.c[3] { s.c[1] } else { s.c[2] }
+}
+
+/// Finds the shift that makes `unloaded` read 0 kg. Only nonlinear fits depend on it.
+/// Returns an error code, and leaves `shift` alone when the load is over 1 kg.
+pub fn Curve.zero_shift(s: Curve, unloaded: f32, mut shift: f32) -> u8 {
+    if s.fitted == 0 {
+        shift = 0.0
+        return OK
+    }
+    let load = s.kg(unloaded)
+    if !(load.abs() <= 1.0) { return ZERO_OUT_OF_RANGE }
+    // Newton's method: the curve increases with bounded slopes, so a few steps converge.
+    let x: f32 = 0.0
+    for _i in 0u32..16 { x -= s.kg_at(x) / s.slope_at(x) }
+    shift = unloaded - (s.reference + x * s.scale)
+    OK
+}
+
+/// Checks that a fit is finite, increasing with the load, and plausible for the hardware.
+pub fn Curve.validate(s: Curve) -> u8 {
+    for i in 0u32..4 { if !s.c[i].is_finite() { return NON_FINITE } }
+    if !(s.reference.is_finite() && s.scale.is_finite() && s.x_min.is_finite() && s.x_max.is_finite()) { return NON_FINITE }
+    if s.scale == 0.0 || s.x_min > s.x_max { return DEGENERATE }
+    if s.model == LINEAR { return if is_valid_factor(s.c[0]) { OK } else { IMPLAUSIBLE_SENSITIVITY } }
+    let low = s.c[1]
+    let high = s.c[2]
+    if s.model == PIECEWISE {
+        if !(s.c[3] >= s.x_min && s.c[3] <= s.x_max) { return INSUFFICIENT_SEGMENT_SUPPORT }
+    } else {
+        low = s.slope_at(s.x_min)
+        high = s.slope_at(s.x_max)
+    }
+    if low <= 0.0 || high <= 0.0 { return NOT_MONOTONIC }
+    low = low * 1000.0 / s.scale.abs()
+    high = high * 1000.0 / s.scale.abs()
+    if !(is_valid_factor(low) && is_valid_factor(high)) { return IMPLAUSIBLE_SENSITIVITY }
+    if low < high {
+        let t = low
+        low = high
+        high = t
+    }
+    // A real load cell changes its sensitivity by a few percent, so a larger bend is a bad point.
+    if low > 1.5 * high { EXCESSIVE_NONLINEARITY } else { OK }
+}
+
+priv fn clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+// ---- Edit rules ----
+
+/// Whether more or better spread points can resolve the error.
+priv fn needs_more_data(error: u8) -> bool { error >= NOT_ENOUGH_POINTS && error <= INSUFFICIENT_SEGMENT_SUPPORT }
+
+priv fn rejected(error: u8) -> Outcome { Outcome { status: REJECTED, error } }
+
+/// Refits the model in use to the edited points. When they do not fit, the previous curve stays in use.
+priv fn Record.refit(mut r: Record) -> Outcome {
+    let error = fit(r.curve.model, r.points, r.count, mut r.curve)
+    r.pending = error
+    Outcome { status: if error == OK { APPLIED } else { PENDING }, error }
+}
+
+/// Adds a point and refits. A point that leaves the fit short of data is stored. A point that makes a
+/// fit of applied points invalid is rejected, so a wrong point cannot skew the calibration.
+pub fn Record.add_point(mut r: Record, p: Point) -> Outcome {
+    if r.count >= MAX_POINTS { return rejected(POINT_LIMIT_REACHED) }
+    if !p.raw.is_finite() || !p.kg.is_finite() { return rejected(NON_FINITE) }
+    let was_pending = r.pending
+    r.points[r.count] = p
+    r.count += 1
+    let out = r.refit()
+    if out.error != OK && !needs_more_data(out.error) && was_pending == OK {
+        r.count -= 1
+        r.pending = was_pending
+        return rejected(out.error)
+    }
+    out
+}
+
+/// Removes a point and refits. The removal is kept when the remaining points do not fit.
+pub fn Record.remove_point(mut r: Record, index: u32) -> Outcome {
+    if index >= r.count { return rejected(INVALID_INDEX) }
+    for i in index + 1..r.count { r.points[i - 1] = r.points[i] }
+    r.count -= 1
+    r.refit()
+}
+
+/// Fits the model to the stored points and uses it, or changes nothing.
+pub fn Record.select_model(mut r: Record, model: u8) -> Outcome {
+    if model > PIECEWISE { return rejected(UNSUPPORTED_MODEL) }
+    let error = fit(model, r.points, r.count, mut r.curve)
+    if error != OK { return rejected(error) }
+    r.pending = OK
+    Outcome { status: APPLIED, error: OK }
+}
+
+// ---- Fits: least squares in f64, with a fixed amount of work ----
+
+@derive(Copy)
+priv struct Xy { x: f64, y: f64 }
+
+priv struct Data {
+    p: [Xy; 20]
+    n: u32
+    levels: [Xy; 20]
+    level_count: u32
+    reference: f64
+    reference_kg: f64
+    scale: f64
+    anchored: bool
+}
+
+/// The basis of a least-squares fit: `[1, x, g(x)]`, or `[x, g(x)]` when the curve passes through zero.
+/// `g` is `x * x`, or `max(0, x - hinge)`.
+@derive(Copy)
+priv struct Basis { anchored: bool, squared: bool, hinge: f64 }
+
+/// Coefficients of `1`, `x` and `g(x)`, and the sum of squared residuals.
+@derive(Copy)
+priv struct Solution { c: [f64; 3], sse: f64, error: u8 }
+
+/// Fits the model and stores the curve in `out`, or returns why the points do not define one.
+/// `out` changes only on success. The points may be those of `out`'s record: they are read first.
+pub fn fit(model: u8, points: [Point; 20], n: u32, mut out: Curve) -> u8 {
+    for i in 0..n { if !points[i].raw.is_finite() || !points[i].kg.is_finite() { return NON_FINITE } }
+    let min_levels: u32 = if model == LINEAR { 2 } else if model == QUADRATIC { 4 } else { 6 }
+    if n < min_levels { return NOT_ENOUGH_POINTS }
+    let d = Data { p: [Xy { x: 0.0, y: 0.0 }; 20], n, levels: [Xy { x: 0.0, y: 0.0 }; 20], level_count: 0,
+        reference: 0.0, reference_kg: 0.0, scale: 0.0, anchored: false }
+    for i in 0..n { d.p[i] = Xy { x: points[i].raw.to_f64(), y: points[i].kg.to_f64() } }
+    d.group_levels()
+    if d.level_count < min_levels { return NOT_ENOUGH_LOAD_LEVELS }
+    if !d.set_reference() { return DEGENERATE }
+
+    let c = Curve.from_factor(0.0)
+    c.fitted = 1
+    c.model = model
+    let error: u8 = OK
+    if model == LINEAR { error = d.linear(mut c) } else {
+        d.to_x(mut c)
+        d.group_levels()
+        error = if model == QUADRATIC { d.quadratic(mut c) } else { d.piecewise(mut c) }
+    }
+    if error != OK { return error }
+    c.reference = d.reference.to_f32()
+    c.scale = d.scale.to_f32()
+    error = c.validate()
+    if error == OK { out = c }
+    error
+}
+
+/// Sorts the points by load and averages loads closer than 2 % of the load span into one level.
+priv fn Data.group_levels(mut d: Data) {
+    // Insertion sort of a copy: at most 20 points.
+    let s = d.p
+    for i in 1..d.n {
+        let v = s[i]
+        let j = i
+        while j > 0 && s[j - 1].y > v.y {
+            s[j] = s[j - 1]
+            j -= 1
+        }
+        s[j] = v
+    }
+    let tolerance = 0.02 * (s[d.n - 1].y - s[0].y)
+    d.level_count = 0
+    let start: u32 = 0
+    while start < d.n {
+        let end = start
+        let sum = Xy { x: 0.0, y: 0.0 }
+        while end < d.n && !(s[end].y - s[start].y > tolerance) {
+            sum.x += s[end].x
+            sum.y += s[end].y
+            end += 1
+        }
+        let count = (end - start).to_f64()
+        d.levels[d.level_count] = Xy { x: sum.x / count, y: sum.y / count }
+        d.level_count += 1
+        start = end
+    }
+}
+
+/// Finds the reference and the signed scale of the calibration coordinate. False for degenerate points.
+priv fn Data.set_reference(mut d: Data) -> bool {
+    let zeros: u32 = 0
+    let zero_raw: f64 = 0.0
+    let sum = Xy { x: 0.0, y: 0.0 }
+    let lo = d.p[0].x
+    let hi = lo
+    for i in 0..d.n {
+        let p = d.p[i]
+        if p.y == 0.0 {
+            zeros += 1
+            zero_raw += p.x
+        }
+        sum.x += p.x
+        sum.y += p.y
+        if p.x < lo { lo = p.x }
+        if p.x > hi { hi = p.x }
+    }
+    d.anchored = zeros > 0
+    if d.anchored { d.reference = zero_raw / zeros.to_f64() } else {
+        d.reference = sum.x / d.n.to_f64()
+        d.reference_kg = sum.y / d.n.to_f64()
+    }
+    // The sign of the load trend through the reference is the wiring polarity.
+    let trend: f64 = 0.0
+    for i in 0..d.n { trend += (d.p[i].x - d.reference) * (d.p[i].y - d.reference_kg) }
+    d.scale = if trend > 0.0 { hi - lo } else { lo - hi }
+    hi > lo && trend != 0.0
+}
+
+/// Converts the points to the calibration coordinate and stores its range in the curve.
+priv fn Data.to_x(mut d: Data, mut c: Curve) {
+    let lo = std.f64.INFINITY
+    let hi = -lo
+    for i in 0..d.n {
+        let x = (d.p[i].x - d.reference) / d.scale
+        d.p[i].x = x
+        if x < lo { lo = x }
+        if x > hi { hi = x }
+    }
+    c.x_min = lo.to_f32()
+    c.x_max = hi.to_f32()
+}
+
+/// The least-squares line through the reference, with loads in grams so the factor rounds as in
+/// earlier firmware.
+priv fn Data.linear(mut d: Data, mut c: Curve) -> u8 {
+    let reference_g: f64 = 0.0
+    if !d.anchored {
+        for i in 0..d.n { reference_g += d.p[i].y * 1000.0 }
+        reference_g = reference_g / d.n.to_f64()
+    }
+    let sum_xy: f64 = 0.0
+    let sum_xx: f64 = 0.0
+    for i in 0..d.n {
+        let dx = d.p[i].x - d.reference
+        sum_xy += dx * (d.p[i].y * 1000.0 - reference_g)
+        sum_xx += dx * dx
+    }
+    if sum_xx < 2.220446049250313e-16 { return DEGENERATE }
+    c.c[0] = (sum_xy / sum_xx).to_f32()
+    c.c[1] = d.reference_kg.to_f32()
+    d.to_x(mut c)
+    if is_valid_factor(c.c[0]) { OK } else { IMPLAUSIBLE_SENSITIVITY }
+}
+
+priv fn Data.quadratic(d: Data, mut c: Curve) -> u8 {
+    let low = d.levels[0].y
+    let span = d.levels[d.level_count - 1].y - low
+    let mid = false
+    for i in 0..d.level_count {
+        let y = d.levels[i].y
+        if y >= low + 0.25 * span && y <= low + 0.75 * span { mid = true }
+    }
+    if !mid { return NO_MID_RANGE_LEVEL }
+    let s = d.solve(Basis { anchored: d.anchored, squared: true, hinge: 0.0 })
+    if s.error != OK { return s.error }
+    c.c = [s.c[2].to_f32(), s.c[1].to_f32(), s.c[0].to_f32(), 0.0]
+    OK
+}
+
+priv fn Data.segments(d: Data, hinge: f64) -> Solution { d.solve(Basis { anchored: d.anchored, squared: false, hinge }) }
+
+const GRID: u32 = 64
+const INVERSE_PHI: f64 = 0.618033988749895
+
+/// Searches the breakpoint between the third-lowest and third-highest load levels, so each segment has
+/// at least three levels: a grid search, then a golden-section refinement around the best candidate.
+priv fn Data.piecewise(d: Data, mut c: Curve) -> u8 {
+    let low = d.levels[2].x
+    let high = d.levels[d.level_count - 3].x
+    if low >= high { return INSUFFICIENT_SEGMENT_SUPPORT }
+    let step = high - low
+    let best: u32 = 0
+    let best_sse = std.f64.INFINITY
+    for i in 0..GRID + 1 {
+        let sse = d.segments(low + step * i.to_f64() / 64.0).sse
+        if sse < best_sse {
+            best = i
+            best_sse = sse
+        }
+    }
+    let on_grid = low + step * best.to_f64() / 64.0
+    let from: u32 = if best == 0 { 0 } else { best - 1 }
+    let to: u32 = if best == GRID { GRID } else { best + 1 }
+    let a = low + step * from.to_f64() / 64.0
+    let b = low + step * to.to_f64() / 64.0
+    let left = b - INVERSE_PHI * (b - a)
+    let right = a + INVERSE_PHI * (b - a)
+    let f_left = d.segments(left).sse
+    let f_right = d.segments(right).sse
+    for _i in 0u32..32 {
+        if f_left <= f_right {
+            b = right
+            right = left
+            f_right = f_left
+            left = b - INVERSE_PHI * (b - a)
+            f_left = d.segments(left).sse
+        } else {
+            a = left
+            left = right
+            f_left = f_right
+            right = a + INVERSE_PHI * (b - a)
+            f_right = d.segments(right).sse
+        }
+    }
+    let hinge = (a + b) / 2.0
+    let s = d.segments(hinge)
+    if s.error != OK || !(s.sse <= best_sse) {
+        hinge = on_grid
+        s = d.segments(hinge)
+        if s.error != OK { return s.error }
+    }
+    let m1 = s.c[1]
+    let m2 = m1 + s.c[2]
+    // Straight points fit any breakpoint equally, so the search lands anywhere.
+    if (m2 - m1).abs() < 0.01 * std.f64.min(m1.abs(), m2.abs()) { return NO_BREAKPOINT }
+    // A minimum at the end of the search may lie past it, with too few levels on one side.
+    if best == 0 || best == GRID { return INSUFFICIENT_SEGMENT_SUPPORT }
+    c.c = [s.c[0].to_f32(), m1.to_f32(), m2.to_f32(), hinge.to_f32()]
+    OK
+}
+
+/// Row of the design matrix, right-aligned: an anchored basis leaves element 0 unused.
+priv fn Basis.row(b: Basis, x: f64) -> [f64; 3] {
+    let g = if b.squared { x * x } else if x > b.hinge { x - b.hinge } else { 0.0 }
+    [if b.anchored { 0.0 } else { 1.0 }, x, g]
+}
+
+/// Least squares by Gaussian elimination of the normal equations. `x` spans at most 1, so these are
+/// well conditioned unless the points do not determine the coefficients.
+priv fn Data.solve(d: Data, basis: Basis) -> Solution {
+    let bad = Solution { c: [0.0, 0.0, 0.0], sse: std.f64.INFINITY, error: DEGENERATE }
+    let first: u32 = if basis.anchored { 1 } else { 0 }
+    // The last column is the right-hand side.
+    let m: [[f64; 4]; 3] = [[0.0; 4]; 3]
+    for i in 0..d.n {
+        let row = basis.row(d.p[i].x)
+        for r in first..3 {
+            for k in first..3 { m[r][k] += row[r] * row[k] }
+            m[r][3] += row[r] * d.p[i].y
+        }
+    }
+    let scale: f64 = 0.0
+    for r in first..3 { if m[r][r] > scale { scale = m[r][r] } }
+    for col in first..3 {
+        let pivot = col
+        for r in col + 1..3 { if m[r][col].abs() >= m[pivot][col].abs() { pivot = r } }
+        if !(m[pivot][col].abs() > 1e-12 * scale) { return bad }
+        if pivot != col {
+            let t = m[pivot]
+            m[pivot] = m[col]
+            m[col] = t
+        }
+        for r in col + 1..3 {
+            let ratio = m[r][col] / m[col][col]
+            for k in col..4 { m[r][k] -= ratio * m[col][k] }
+        }
+    }
+    let s = Solution { c: [0.0, 0.0, 0.0], sse: 0.0, error: OK }
+    let r: u32 = 3
+    while r > first {
+        r -= 1
+        let known: f64 = 0.0
+        for k in r + 1..3 { known += m[r][k] * s.c[k] }
+        s.c[r] = (m[r][3] - known) / m[r][r]
+        if !s.c[r].is_finite() {
+            bad.error = NON_FINITE
+            return bad
+        }
+    }
+    for i in 0..d.n {
+        let row = basis.row(d.p[i].x)
+        let e: f64 = -d.p[i].y
+        for k in first..3 { e += row[k] * s.c[k] }
+        s.sse += e * e
+    }
+    s
+}
