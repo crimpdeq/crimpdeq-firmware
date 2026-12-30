@@ -293,6 +293,13 @@ priv fn Dev.queue(mut s: Dev, op: u8, arg: u32) -> bool {
     true
 }
 
+/// Whether the next load cell command can run. It waits until all replies of the one before are in the queue.
+pub fn Dev.command_ready(mut s: Dev) -> bool {
+    if s.cmd_len == 0 { return false }
+    s.pump_replies()
+    s.gen == 0
+}
+
 pub fn Dev.next_command(mut s: Dev) -> Cmd {
     let c = s.cmds[s.cmd_head]
     s.cmd_head = (s.cmd_head + 1) % COMMANDS

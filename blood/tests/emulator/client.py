@@ -66,10 +66,11 @@ class Device:
         self.close()
         self.start()
 
-    def send(self, packet):
+    def send(self, *packets):
         if VERBOSE:
-            print("  >", packet.hex())
-        self.qemu.stdin.write(packet.hex().encode() + b"\n")
+            for packet in packets:
+                print("  >", packet.hex())
+        self.qemu.stdin.write(b"".join(packet.hex().encode() + b"\n" for packet in packets))
         self.qemu.stdin.flush()
 
     def event(self, code, data):
@@ -124,8 +125,10 @@ class Device:
         assert self.request(struct.pack("<BH", 2, 247)) == struct.pack("<BH", 3, 247), "MTU"
         assert self.request(struct.pack("<BHH", 0x12, CCCD, 1)) == b"\x13", "subscribe"
 
-    def attribute(self, pdu):
-        self.send(struct.pack("<BHHHH", 2, 0x2000 | HANDLE, len(pdu) + 4, len(pdu), 4) + pdu)
+    def attribute(self, *pdus):
+        """Sends ATT PDUs right after each other, so the firmware gets them together."""
+        packets = [struct.pack("<BHHHH", 2, 0x2000 | HANDLE, len(p) + 4, len(p), 4) + p for p in pdus]
+        self.send(*packets)
 
     def request(self, pdu):
         self.attribute(pdu)
@@ -267,6 +270,37 @@ def settings(d):
     check("reset calibration", d.ask(0x74)[0] == 5 and d.calibration()[1] == [])
 
 
+def back_to_back(d):
+    """Packets that arrive before the firmware has answered the one before."""
+    d.connect()
+    # Writes without a response.
+    get_rate, remove_first = (struct.pack("<BH", 0x52, CONTROL) + bytes(c) for c in ([0x76], [0x78, 0]))
+    answered = 0
+    for _ in range(5):
+        d.attribute(struct.pack("<BH", 0x0A, 5), get_rate)
+        try:
+            answered += d.att.get(timeout=1) == b"\x0b\0\0"
+        except queue.Empty:
+            pass
+        d.drain()
+    check("read before a command", answered == 5, f"{answered} of 5 answered")
+
+    for kg in (0.0, 10.0, 20.0):
+        d.control(0x69, *struct.pack("<f", kg))
+        d.drain()
+    d.attribute(remove_first, remove_first)
+    codes = [code for code, _ in d.drain()]
+    check("two removals", codes == [5, 6, 6, 9, 5, 6, 9], f"answers {codes}")
+    # More replies than the response queue holds, then another command.
+    for i in range(18):
+        d.control(0x69, *struct.pack("<f", i + 1.0))
+        d.drain()
+    d.attribute(struct.pack("<BHB", 0x52, CONTROL, 0x79), remove_first)
+    codes = [code for code, _ in d.drain()]
+    check("details, then a removal", codes[25:] == [5] + 18 * [6] + [9] and len(set(codes[:25])) == 1,
+          f"answers {codes}")
+
+
 def run(scenario):
     d = Device(build_flash(scenario.__name__))
     try:
@@ -280,7 +314,7 @@ def run(scenario):
 
 def main():
     names = [a for a in sys.argv[1:] if a != "-v"]
-    scenarios = [s for s in (protocol, measurement, fast_measurement, settings) if not names or s.__name__ in names]
+    scenarios = [s for s in (protocol, measurement, fast_measurement, settings, back_to_back) if not names or s.__name__ in names]
     threads = [threading.Thread(target=run, args=[s]) for s in scenarios]
     for t in threads:
         t.start()

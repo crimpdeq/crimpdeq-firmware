@@ -303,7 +303,7 @@ pub fn run(mut c: Cell, mut d: dev.Dev) -> u64 needs { hw.Hw } {
             }
             continue
         }
-        if d.cmd_len != 0 {
+        if d.command_ready() {
             // The samples up to here use the old tare and calibration.
             c.ring.commit()
             let cmd = d.next_command()

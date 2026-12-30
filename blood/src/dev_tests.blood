@@ -95,6 +95,33 @@ test "a removal is always answered" {
     assert expect(mut s, 9, 1, 0) && s.out_len == 0 && !s.record_dirty
 }
 
+test "a command waits for the replies of the one before" {
+    let s = new_dev()
+    for i in 0u32..20 { s.sampled(dev.Cmd { op: dev.ADD_POINT, arg: i.to_f32().to_bits() }, true, i.to_f32() * 10000.0) }
+    s.pump_replies()
+    while s.out_len != 0 {
+        s.drop_response()
+        s.pump_replies()
+    }
+    for _i in 0u32..2 { let _q = write(mut s, dev.REMOVE_POINT, 0, 0, 2) }
+    assert s.command_ready()
+    s.run(s.next_command())
+    // The factor, 19 points and the answer do not fit the queue.
+    assert !s.command_ready() && s.cmd_len == 1
+    for _i in 0u32..5 { s.drop_response() }
+    assert s.command_ready()
+    s.run(s.next_command())
+    assert !s.command_ready()
+    let removed: u32 = 0
+    loop {
+        s.pump_replies()
+        if s.out_len == 0 { break }
+        if s.out[s.out_head].b[0] == dev.R_POINT_REMOVED { removed += 1 }
+        s.drop_response()
+    }
+    assert removed == 2 && s.record.count == 18
+}
+
 test "a stored point answers with the factor and the points" {
     let s = new_dev()
     s.sampled(dev.Cmd { op: dev.ADD_POINT, arg: 0 }, true, 1000.0)

@@ -34,6 +34,8 @@ const FAST_ADVERTISING_US: u64 = 30_000_000
 const UPDATE_RETRY_US: u64 = 2_000_000
 /// Repetitions while the wanted parameters stay the same, as the central can also refuse them.
 const UPDATE_RETRIES: u32 = 2
+/// Replies to the peer that can wait. A peer sends one ATT request at a time, so more only comes from a faulty one.
+const REPLIES: u32 = 4
 const RETRY_US: u64 = 1_000_000
 
 // HCI commands, sent one at a time from the lowest bit up.
@@ -112,7 +114,11 @@ pub struct Host {
     credits: u32
 
     rx: Packet
+    /// The reply being built, then the finished ones that wait to be sent.
     rsp: Packet
+    replies: [Packet; 4]
+    reply_head: u32
+    reply_len: u32
     cmd: [u8; 12]
     cmd_n: u32
 }
@@ -302,10 +308,12 @@ priv fn Host.build(mut h: Host, bit: u32, mut p: Packet) {
 /// Returns false when there is nothing to send.
 pub fn Host.next(mut h: Host, mut p: Packet) -> bool {
     if h.connected && h.credits > 0 {
-        if h.rsp.n != 0 {
-            for i in 0..h.rsp.n { p.b[i] = h.rsp.b[i] }
-            p.n = h.rsp.n
-            h.rsp.n = 0
+        if h.reply_len != 0 {
+            let r = h.reply_head
+            p.n = h.replies[r].n
+            for i in 0..p.n { p.b[i] = h.replies[r].b[i] }
+            h.reply_head = (r + 1) % REPLIES
+            h.reply_len -= 1
             h.credits -= 1
             return true
         }
@@ -400,7 +408,7 @@ priv fn Host.le_event(mut h: Host, p: Packet, now: u64) -> u8 {
         h.retries = 0
         h.credits = h.acl_total
         h.rx.n = 0
-        h.rsp.n = 0
+        h.reply_len = 0
         h.timer = 0
         h.todo = LINK
         return CONNECTED
@@ -491,7 +499,13 @@ priv fn Host.acl(mut h: Host, p: Packet) -> u8 {
         }
     }
     h.rx.n = 0
-    if h.rsp.n == PDU { h.rsp.n = 0 } else { h.rsp.finish(h.handle, cid) }
+    if h.rsp.n != PDU && h.reply_len < REPLIES {
+        h.rsp.finish(h.handle, cid)
+        let r = (h.reply_head + h.reply_len) % REPLIES
+        h.replies[r].n = h.rsp.n
+        for i in 0..h.rsp.n { h.replies[r].b[i] = h.rsp.b[i] }
+        h.reply_len += 1
+    }
     event
 }
 

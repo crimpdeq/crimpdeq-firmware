@@ -209,7 +209,10 @@ pub fn app(mut a: App) needs { hw.Hw } {
         if a.usb { due = sooner(due, a.usb_at) }
         due = sooner(due, a.run_led(now))
         due = sooner(due, a.run_sleep(now))
+        let held = a.dev.gen != 0
         a.transmit()
+        // The next command waited for the replies.
+        if held && a.dev.gen == 0 { kernel.signal() }
         if a.host.timer != 0 { due = sooner(due, a.host.timer) }
         kernel.wait(due, !a.usb && !a.cell.on)
     }
