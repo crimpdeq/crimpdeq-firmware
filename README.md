@@ -6,7 +6,7 @@
 
 Meet [Crimpdeq](https://crimpdeq.com), a portable digital force sensor designed for climbers, coaches, and therapists to measure and train finger strength, pulling power, and endurance.
 
-Crimpdeq is a fully open-source project: an ESP32-C3 [PCB](https://github.com/crimpdeq/crimpdeq-pcb) with an ADS1220 ratiometric load-cell front end and a MAX17048 fuel gauge, a WH-C100 crane scale, a 3D-printable [case](https://github.com/crimpdeq/crimpdeq-case), and firmware fully written in Rust!
+Crimpdeq combines an ESP32-C3 [PCB](https://github.com/crimpdeq/crimpdeq-pcb) with an ADS1220 ratiometric load-cell front end and a MAX17048 fuel gauge, a WH-C100 crane scale, a 3D-printable [case](https://github.com/crimpdeq/crimpdeq-case), and open-source firmware written in Rust.
 
 
 > [!NOTE]
@@ -22,8 +22,8 @@ These specs describe PCB V4 with case [`v4.1.0`](https://github.com/crimpdeq/cri
 - ADS1220 24-bit load-cell ADC
 - Communicates via Bluetooth Low Energy (BLE)
 - Open-source firmware written in Rust
-- Open-source PCB design
-- Open-source 3D case design
+- Source-available PCB design
+- Source-available 3D case design
 - Automatic sleep after 4 minutes without a connection, or 10 minutes connected without measuring or sending commands
 - Compatible with Tindeq Progressor app ([Android](https://play.google.com/store/apps/details?id=com.progressor&hl=es_419) | [iOS](https://apps.apple.com/es/app/tindeq-progressor/id1380412428))
 - Compatible with Frez app (formerly ClimbHarder) ([Android](https://play.google.com/store/apps/details?id=com.holdtight.climbharder&pcampaignid=web_share) | [iOS](https://apps.apple.com/us/app/climbharder-no-hang-training/id6730120024))
@@ -93,12 +93,21 @@ Contributions are welcome! Feel free to:
 If you encounter any issue or want to leave any feedback, please [open an issue](https://github.com/crimpdeq/crimpdeq-firmware/issues/new)
 
 ## License
-This repository is licensed under either of:
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
-- MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+The firmware code is available under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
-at your option.
+This README and its code examples keep the software licenses. For the
+[Crimpdeq book](https://github.com/crimpdeq/crimpdeq-book) and
+[project media](https://github.com/crimpdeq/crimpdeq-promo#license),
+check the license notices in the version you use. Third-party material
+retains its own terms.
+
+The [PCB](https://github.com/crimpdeq/crimpdeq-pcb/blob/main/LICENSE) and
+[case](https://github.com/crimpdeq/crimpdeq-case/blob/main/LICENSE) have separate
+hardware licenses. Before placing an order, check the license shipped with
+each revision. Fabricators need prior written permission unless that license
+expressly allows the service. Check the terms separately before selling parts
+or assembled devices.
 
 ## Kudos
 - @bjoernQ for helping me during the development and developing the [`bleps`](https://github.com/bjoernQ/bleps) crate, which the first versions of this firmware were built on.
