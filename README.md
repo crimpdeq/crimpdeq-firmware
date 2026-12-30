@@ -96,17 +96,18 @@ If you encounter any issue or want to leave any feedback, please [open an issue]
 
 The firmware code is available under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
-This README and its code examples keep the software licenses. The
-[Crimpdeq book](https://github.com/crimpdeq/crimpdeq-book#license) and
-original project media use [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).
-Third-party material retains its own terms.
+This README and its code examples keep the software licenses. For the
+[Crimpdeq book](https://github.com/crimpdeq/crimpdeq-book) and
+[project media](https://github.com/crimpdeq/crimpdeq-promo#license),
+check the license notices in the version you use. Third-party material
+retains its own terms.
 
 The [PCB](https://github.com/crimpdeq/crimpdeq-pcb/blob/main/LICENSE) and
 [case](https://github.com/crimpdeq/crimpdeq-case/blob/main/LICENSE) have separate
-hardware licenses. Check the terms for each revision you use. Section 3 of
-the Crimpdeq Non-Commercial Hardware License 1.0 allows paid fabrication
-for non-commercial personal, educational or research builds. Under that
-license, sales require prior written permission.
+hardware licenses. Before placing an order, check the license shipped with
+each revision. Fabricators need prior written permission unless that license
+expressly allows the service. Check the terms separately before selling parts
+or assembled devices.
 
 ## Kudos
 - @bjoernQ for helping me during the development and developing the [`bleps`](https://github.com/bjoernQ/bleps) crate, which the first versions of this firmware were built on.
